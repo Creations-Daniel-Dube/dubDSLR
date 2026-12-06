@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::messages::{CommCmd, ProcessJob, UiMsg};
 use super::session::IdentityInfo;
+use super::session_health::is_session_dead;
 use super::slots::SharedLatest;
 
 pub fn spawn(
@@ -37,15 +38,18 @@ pub fn spawn(
                 tracing::info!("comm worker started");
                 let mut camera: Option<Arc<Mutex<Box<dyn Camera>>>> = None;
                 let live_running = Arc::new(AtomicBool::new(false));
+                let session_dead = Arc::new(AtomicBool::new(false));
                 let mut live_task: Option<JoinHandle<()>> = None;
 
                 while let Some(cmd) = cmd_rx.recv().await {
+                    // Live poller may have reported a dead TCP link — drop the handle.
+                    if session_dead.swap(false, Ordering::SeqCst) {
+                        pause_live_poller(&live_running, &mut live_task).await;
+                        camera = None;
+                    }
                     match cmd {
                         CommCmd::Shutdown => {
-                            live_running.store(false, Ordering::SeqCst);
-                            if let Some(t) = live_task.take() {
-                                t.abort();
-                            }
+                            pause_live_poller(&live_running, &mut live_task).await;
                             if let Some(cam) = camera.take() {
                                 let mut g = cam.lock().await;
                                 let _ = g.stop_liveview().await;
@@ -68,9 +72,15 @@ pub fn spawn(
                             backend,
                             name,
                         } => {
+                            pause_live_poller(&live_running, &mut live_task).await;
+                            if let Some(old) = camera.take() {
+                                let mut g = old.lock().await;
+                                let _ = g.stop_liveview().await;
+                                let _ = g.disconnect().await;
+                            }
+                            session_dead.store(false, Ordering::SeqCst);
                             let _ = ui_tx
                                 .send(UiMsg::Status(format!("Connexion à {host}…")));
-                            // Disk I/O on blocking pool; TCP stays async. UI thread is unaffected.
                             let id = match tokio::task::spawn_blocking({
                                 let name = name.clone();
                                 move || identity::load_or_create(&name)
@@ -105,10 +115,7 @@ pub fn spawn(
                             }
                         }
                         CommCmd::Disconnect => {
-                            live_running.store(false, Ordering::SeqCst);
-                            if let Some(t) = live_task.take() {
-                                t.abort();
-                            }
+                            pause_live_poller(&live_running, &mut live_task).await;
                             if let Some(cam) = camera.take() {
                                 let mut g = cam.lock().await;
                                 let _ = g.stop_liveview().await;
@@ -129,97 +136,121 @@ pub fn spawn(
                             if let Some(cam) = &camera {
                                 let cam = cam.clone();
                                 let ui = ui_tx.clone();
-                                tokio::spawn(async move {
-                                    let result = {
-                                        let mut g = cam.lock().await;
-                                        g.get_props().await.map_err(|e| e.to_string())
-                                    };
-                                    let _ = ui.send(UiMsg::Props(result));
-                                });
+                                // Result checked on main loop via message — also drop session if dead.
+                                let result = {
+                                    let mut g = cam.lock().await;
+                                    g.get_props().await.map_err(|e| e.to_string())
+                                };
+                                if let Err(ref e) = result {
+                                    if is_session_dead(e) {
+                                        camera = None;
+                                        live_running.store(false, Ordering::SeqCst);
+                                        let _ = ui.send(UiMsg::SessionLost(e.clone()));
+                                        continue;
+                                    }
+                                }
+                                let _ = ui.send(UiMsg::Props(result));
                             }
                         }
                         CommCmd::SetProp { kind, value } => {
                             if let Some(cam) = &camera {
                                 let cam = cam.clone();
                                 let ui = ui_tx.clone();
-                                tokio::spawn(async move {
-                                    let result = {
-                                        let mut g = cam.lock().await;
-                                        g.set_prop(kind, &value)
-                                            .await
-                                            .map_err(|e| e.to_string())
-                                    };
-                                    let ok = result.is_ok();
-                                    let _ = ui.send(UiMsg::PropSet(result));
-                                    if ok {
-                                        let props = {
-                                            let mut g = cam.lock().await;
-                                            g.get_props().await.map_err(|e| e.to_string())
-                                        };
-                                        let _ = ui.send(UiMsg::Props(props));
+                                let result = {
+                                    let mut g = cam.lock().await;
+                                    g.set_prop(kind, &value)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                };
+                                if let Err(ref e) = result {
+                                    if is_session_dead(e) {
+                                        camera = None;
+                                        live_running.store(false, Ordering::SeqCst);
+                                        let _ = ui.send(UiMsg::SessionLost(e.clone()));
+                                        continue;
                                     }
-                                });
+                                }
+                                let ok = result.is_ok();
+                                let _ = ui.send(UiMsg::PropSet(result));
+                                if ok {
+                                    let props = {
+                                        let mut g = cam.lock().await;
+                                        g.get_props().await.map_err(|e| e.to_string())
+                                    };
+                                    if let Err(ref e) = props {
+                                        if is_session_dead(e) {
+                                            camera = None;
+                                            live_running.store(false, Ordering::SeqCst);
+                                            let _ = ui.send(UiMsg::SessionLost(e.clone()));
+                                            continue;
+                                        }
+                                    }
+                                    let _ = ui.send(UiMsg::Props(props));
+                                }
                             }
                         }
                         CommCmd::Capture => {
-                            if let Some(cam) = &camera {
-                                // Pause live poller but keep EVF on for 6D reliability.
-                                live_running.store(false, Ordering::SeqCst);
-                                if let Some(t) = live_task.take() {
-                                    t.abort();
+                            if camera.is_none() {
+                                continue;
+                            }
+                            // CRITICAL: never abort mid-PTP — wait for the poller to release
+                            // the mutex between frames. Aborting mid-transaction kills TCP.
+                            pause_live_poller(&live_running, &mut live_task).await;
+                            let _ = ui_tx.send(UiMsg::LivePaused);
+                            let _ = ui_tx.send(UiMsg::Status(
+                                "Capture… (RAW ~20 Mo ≈ 30–90 s en Wi-Fi)".into(),
+                            ));
+                            tracing::info!("live view poller paused — EVF left on for capture");
+
+                            let cam = camera.as_ref().unwrap().clone();
+                            let result = {
+                                let mut g = cam.lock().await;
+                                g.capture().await.map_err(|e| e.to_string())
+                            };
+                            match result {
+                                Ok(shot) => {
+                                    let _ = ui_tx.send(UiMsg::Status(format!(
+                                        "Traitement vignette — {} ({} Ko)…",
+                                        shot.suggested_name,
+                                        shot.data.len() / 1024
+                                    )));
+                                    let _ = capture_job_tx.send(ProcessJob::CaptureDone {
+                                        data: shot.data,
+                                        suggested_name: shot.suggested_name,
+                                        preview_jpeg: shot.preview_jpeg,
+                                    });
                                 }
-                                let _ = ui_tx.send(UiMsg::LivePaused);
-                                let _ = ui_tx.send(UiMsg::Status(
-                                    "Capture… (RAW ~20 Mo ≈ 30–90 s en Wi-Fi)".into(),
-                                ));
-                                let cam = cam.clone();
-                                let ui = ui_tx.clone();
-                                let jobs = capture_job_tx.clone();
-                                tokio::spawn(async move {
-                                    // Small yield so aborted live task releases the mutex.
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                    let result = {
-                                        let mut g = cam.lock().await;
-                                        g.capture().await.map_err(|e| e.to_string())
-                                    };
-                                    match result {
-                                        Ok(shot) => {
-                                            let _ = ui.send(UiMsg::Status(format!(
-                                                "Traitement vignette — {} ({} Ko)…",
-                                                shot.suggested_name,
-                                                shot.data.len() / 1024
-                                            )));
-                                            let _ = jobs.send(ProcessJob::CaptureDone {
-                                                data: shot.data,
-                                                suggested_name: shot.suggested_name,
-                                                preview_jpeg: shot.preview_jpeg,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = ui.send(UiMsg::CaptureFailed(e));
-                                        }
+                                Err(e) => {
+                                    let dead = is_session_dead(&e);
+                                    let _ = ui_tx.send(UiMsg::CaptureFailed(e.clone()));
+                                    if dead {
+                                        camera = None;
+                                        let _ = ui_tx.send(UiMsg::SessionLost(e));
                                     }
-                                });
+                                }
                             }
                         }
                         CommCmd::StartLive { interval_ms } => {
                             if let Some(cam) = &camera {
-                                live_running.store(false, Ordering::SeqCst);
-                                if let Some(t) = live_task.take() {
-                                    t.abort();
-                                }
+                                pause_live_poller(&live_running, &mut live_task).await;
                                 live_running.store(true, Ordering::SeqCst);
                                 let cam = cam.clone();
                                 let ui = ui_tx.clone();
                                 let live_in = live_jpeg_in.clone();
                                 let running = live_running.clone();
+                                let dead_flag = session_dead.clone();
                                 let handle = tokio::spawn(async move {
                                     {
                                         let mut g = cam.lock().await;
                                         if let Err(e) = g.start_liveview().await {
                                             running.store(false, Ordering::SeqCst);
-                                            let _ = ui
-                                                .send(UiMsg::LiveStarted(Err(e.to_string())));
+                                            let msg = e.to_string();
+                                            if is_session_dead(&msg) {
+                                                dead_flag.store(true, Ordering::SeqCst);
+                                                let _ = ui.send(UiMsg::SessionLost(msg));
+                                            } else {
+                                                let _ = ui.send(UiMsg::LiveStarted(Err(msg)));
+                                            }
                                             return;
                                         }
                                     }
@@ -232,7 +263,6 @@ pub fn spawn(
                                         };
                                         match frame {
                                             Ok(jpeg) => {
-                                                // Latest-wins slot: never queue behind the decoder.
                                                 live_in.push(jpeg);
                                             }
                                             Err(e) => {
@@ -242,18 +272,14 @@ pub fn spawn(
                                                     || msg.contains("CanonNotReady")
                                                     || msg.contains("0xa102")
                                                     || msg.contains("0xA102");
-                                                let fatal = msg.contains("early eof")
-                                                    || msg.contains("10053")
-                                                    || msg.contains("10054")
-                                                    || msg.contains("coupée")
-                                                    || msg.contains("abandonnée")
-                                                    || msg.contains("not connected");
+                                                if is_session_dead(&msg) {
+                                                    running.store(false, Ordering::SeqCst);
+                                                    dead_flag.store(true, Ordering::SeqCst);
+                                                    let _ = ui.send(UiMsg::SessionLost(msg));
+                                                    break;
+                                                }
                                                 if !soft {
                                                     let _ = ui.send(UiMsg::LiveError(msg));
-                                                }
-                                                if fatal {
-                                                    running.store(false, Ordering::SeqCst);
-                                                    break;
                                                 }
                                             }
                                         }
@@ -267,25 +293,25 @@ pub fn spawn(
                             }
                         }
                         CommCmd::StopLive { keep_evf } => {
-                            live_running.store(false, Ordering::SeqCst);
-                            if let Some(t) = live_task.take() {
-                                t.abort();
-                            }
+                            pause_live_poller(&live_running, &mut live_task).await;
                             if keep_evf {
                                 let _ = ui_tx.send(UiMsg::LivePaused);
                                 let _ = ui_tx.send(UiMsg::Status(
                                     "Live view en pause (EVF actif pour la capture)…".into(),
                                 ));
                             } else if let Some(cam) = &camera {
-                                let cam = cam.clone();
-                                let ui = ui_tx.clone();
-                                tokio::spawn(async move {
-                                    let stop = {
-                                        let mut g = cam.lock().await;
-                                        g.stop_liveview().await.map_err(|e| e.to_string())
-                                    };
-                                    let _ = ui.send(UiMsg::LiveStopped(stop));
-                                });
+                                let stop = {
+                                    let mut g = cam.lock().await;
+                                    g.stop_liveview().await.map_err(|e| e.to_string())
+                                };
+                                if let Err(ref e) = stop {
+                                    if is_session_dead(e) {
+                                        camera = None;
+                                        let _ = ui_tx.send(UiMsg::SessionLost(e.clone()));
+                                        continue;
+                                    }
+                                }
+                                let _ = ui_tx.send(UiMsg::LiveStopped(stop));
                             } else {
                                 let _ = ui_tx.send(UiMsg::LiveStopped(Ok(())));
                             }
@@ -352,6 +378,27 @@ pub fn spawn(
         .expect("spawn comm worker")
 }
 
+/// Stop the live poller without aborting mid-PTP transaction.
+async fn pause_live_poller(live_running: &AtomicBool, live_task: &mut Option<JoinHandle<()>>) {
+    live_running.store(false, Ordering::SeqCst);
+    let Some(t) = live_task.take() else {
+        return;
+    };
+    let mut waited_ms = 0u64;
+    while !t.is_finished() && waited_ms < 3000 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        waited_ms += 40;
+    }
+    if !t.is_finished() {
+        tracing::warn!(
+            waited_ms,
+            "live poller stuck mid-PTP — aborting (session may need reconnect)"
+        );
+        t.abort();
+    }
+    let _ = t.await;
+}
+
 /// Helper so callers can build the command channel pair easily.
 pub fn command_channel() -> (
     mpsc::UnboundedSender<CommCmd>,
@@ -362,6 +409,5 @@ pub fn command_channel() -> (
 
 pub type CommTx = mpsc::UnboundedSender<CommCmd>;
 
-/// Drain unused std Receiver type export for documentation clarity.
 #[allow(dead_code)]
 type _StdRx = StdReceiver<()>;

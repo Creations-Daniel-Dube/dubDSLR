@@ -116,6 +116,27 @@ impl PtpIpBackend {
         }
     }
 
+    fn drop_session(&mut self) {
+        self.session = None;
+        self.liveview = false;
+    }
+
+    fn is_fatal_transport(err: &Error) -> bool {
+        let msg = err.to_string().to_ascii_lowercase();
+        msg.contains("early eof")
+            || msg.contains("10053")
+            || msg.contains("10054")
+            || msg.contains("coupée")
+            || msg.contains("coupee")
+            || msg.contains("abandonnée")
+            || msg.contains("abandonnee")
+            || msg.contains("connexion tcp")
+            || msg.contains("broken pipe")
+            || msg.contains("connection reset")
+            || msg.contains("forcibly closed")
+            || matches!(err, Error::NotConnected)
+    }
+
     async fn wait_object_added(&mut self, attempts: usize) -> Result<(u32, Option<u16>)> {
         // Collect candidates briefly so JPEG+RAW pairs can prefer the JPEG.
         let mut candidates: Vec<(u32, Option<u16>)> = Vec::new();
@@ -146,6 +167,11 @@ impl PtpIpBackend {
                             );
                         }
                     }
+                }
+                Err(e) if Self::is_fatal_transport(&e) => {
+                    tracing::error!(error = %e, "session died while waiting for object");
+                    self.drop_session();
+                    return Err(e);
                 }
                 Err(e) => tracing::warn!(error = %e, attempt = i, "GetEvent during capture wait"),
             }
@@ -385,6 +411,96 @@ impl PtpIpBackend {
             data.len()
         )))
     }
+
+    async fn capture_inner(&mut self) -> Result<CaptureResult> {
+        let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
+
+        // Prefer BOTH so card + PC get the file; fall back to HOST with retries.
+        if let Err(e) = self
+            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 8)
+            .await
+        {
+            tracing::warn!(error = %e, "capture dest BOTH failed; trying HOST");
+            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 8)
+                .await?;
+        }
+        let _ = self.poll_events().await;
+
+        // Half-press then full press (no AF on full press if AF path is busy).
+        let _ = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[1, 0], 5)
+            .await;
+        sleep(Duration::from_millis(250)).await;
+        if let Err(e) = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 0], 5)
+            .await
+        {
+            tracing::warn!(error = %e, "full press with AF failed; trying without AF");
+            self.no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 1], 5)
+                .await?;
+        }
+        sleep(Duration::from_millis(400)).await;
+        let _ = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[2], 3)
+            .await;
+        let _ = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[1], 3)
+            .await;
+
+        let (handle, format) = match self.wait_object_added(80).await {
+            Ok(h) => h,
+            Err(wait_err) if Self::is_fatal_transport(&wait_err) => return Err(wait_err),
+            Err(wait_err) => {
+                tracing::warn!(error = %wait_err, "no transfer event; trying EOS Capture opcode");
+                match self.no_data_retry(EOS_OC_CAPTURE, &[], 5).await {
+                    Ok(()) => {}
+                    Err(e) if Self::is_fatal_transport(&e) => return Err(e),
+                    Err(e) => {
+                        return Err(Error::PtpIp(format!(
+                            "capture failed ({wait_err}); fallback also failed ({e})"
+                        )));
+                    }
+                }
+                self.wait_object_added(60).await.map_err(|e| {
+                    if Self::is_fatal_transport(&e) {
+                        e
+                    } else {
+                        Error::PtpIp(format!(
+                            "capture failed ({wait_err}); fallback also failed ({e})"
+                        ))
+                    }
+                })?
+            }
+        };
+
+        tracing::info!(
+            handle,
+            format = format.map(|f| format!("0x{f:04x}")),
+            "starting download (chunked; RAW can take 30–90s on Wi-Fi)"
+        );
+        let (data, preview_jpeg) = self.download_object(handle).await?;
+        let _ = self
+            .session()?
+            .no_data(EOS_OC_TRANSFER_COMPLETE, &[handle])
+            .await;
+
+        let suggested_name = if data.starts_with(&[0xFF, 0xD8]) || format == Some(0x3801) {
+            format!("IMG_{handle:08X}.JPG")
+        } else if data.starts_with(b"II*\0")
+            || data.starts_with(b"MM\0*")
+            || format == Some(0xB103)
+        {
+            format!("IMG_{handle:08X}.CR2")
+        } else {
+            format!("IMG_{handle:08X}.BIN")
+        };
+
+        Ok(CaptureResult {
+            data,
+            suggested_name,
+            preview_jpeg,
+        })
+    }
 }
 
 #[async_trait]
@@ -424,7 +540,12 @@ impl Camera for PtpIpBackend {
 
     async fn get_props(&mut self) -> Result<CameraProps> {
         if let Err(e) = self.refresh_props().await {
-            // Keep last-known values if a later poll fails.
+            if Self::is_fatal_transport(&e) {
+                tracing::error!(error = %e, "session dead during refresh_props");
+                self.drop_session();
+                return Err(e);
+            }
+            // Keep last-known values if a later poll fails transiently.
             tracing::warn!(error = %e, "refresh_props failed; returning cached values");
         }
         Ok(CameraProps {
@@ -452,92 +573,42 @@ impl Camera for PtpIpBackend {
     }
 
     async fn capture(&mut self) -> Result<CaptureResult> {
-        let was_liveview = self.liveview;
-
         // 6D Wi-Fi: shooting *while* EVF is up is the reliable path.
-        // Leaving LV and shooting immediately hits DeviceBusy while the mirror drops.
-        if was_liveview {
+        // Leaving LV and shooting immediately hits DeviceBusy / no ObjectAdded.
+        if self.liveview {
             tracing::info!("capturing while live view is active");
         } else {
-            // If LV was just stopped by the UI, give the body time to settle.
-            self.settle_after_liveview().await?;
-        }
-
-        let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
-
-        // Prefer BOTH so card + PC get the file; fall back to HOST with retries.
-        if let Err(e) = self
-            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 8)
-            .await
-        {
-            tracing::warn!(error = %e, "capture dest BOTH failed; trying HOST");
-            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 8)
-                .await?;
-        }
-        let _ = self.poll_events().await;
-
-        // Half-press then full press (no AF on full press if AF path is busy).
-        let _ = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[1, 0], 5)
-            .await;
-        sleep(Duration::from_millis(250)).await;
-        if let Err(e) = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 0], 5)
-            .await
-        {
-            tracing::warn!(error = %e, "full press with AF failed; trying without AF");
-            self.no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 1], 5)
-                .await?;
-        }
-        // Shutter time — allow long exposures a bit of headroom.
-        sleep(Duration::from_millis(400)).await;
-        let _ = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[2], 3)
-            .await;
-        let _ = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[1], 3)
-            .await;
-
-        let (handle, format) = match self.wait_object_added(100).await {
-            Ok(h) => h,
-            Err(wait_err) => {
-                tracing::warn!(error = %wait_err, "no transfer event; trying EOS Capture opcode");
-                self.no_data_retry(EOS_OC_CAPTURE, &[], 5).await?;
-                self.wait_object_added(100).await.map_err(|e| {
-                    Error::PtpIp(format!(
-                        "capture failed ({wait_err}); fallback also failed ({e})"
-                    ))
-                })?
+            tracing::info!("enabling EVF for capture (6D Wi-Fi reliability)");
+            match self.start_liveview().await {
+                Ok(()) => sleep(Duration::from_millis(400)).await,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "could not re-enable EVF — settling then shooting anyway"
+                    );
+                    self.settle_after_liveview().await?;
+                }
             }
-        };
+        }
 
-        tracing::info!(
-            handle,
-            format = format.map(|f| format!("0x{f:04x}")),
-            "starting download (chunked; RAW can take 30–90s on Wi-Fi)"
-        );
-        let (data, preview_jpeg) = self.download_object(handle).await?;
-        let _ = self
-            .session()?
-            .no_data(EOS_OC_TRANSFER_COMPLETE, &[handle])
-            .await;
-
-        let suggested_name = if data.starts_with(&[0xFF, 0xD8]) || format == Some(0x3801) {
-            format!("IMG_{handle:08X}.JPG")
-        } else if data.starts_with(b"II*\0")
-            || data.starts_with(b"MM\0*")
-            || format == Some(0xB103)
-        {
-            format!("IMG_{handle:08X}.CR2")
-        } else {
-            format!("IMG_{handle:08X}.BIN")
-        };
-
-        Ok(CaptureResult {
-            data,
-            suggested_name,
-            preview_jpeg,
-        })
+        let capture_result = self.capture_inner().await;
+        if let Err(ref e) = capture_result {
+            if Self::is_fatal_transport(e) {
+                self.drop_session();
+            } else if self.session.is_some() {
+                // Ensure shutter buttons are released even on soft failure.
+                let _ = self
+                    .session()?
+                    .no_data(EOS_OC_REMOTE_RELEASE_OFF, &[2])
+                    .await;
+                let _ = self
+                    .session()?
+                    .no_data(EOS_OC_REMOTE_RELEASE_OFF, &[1])
+                    .await;
+                let _ = self.poll_events().await;
+            }
+        }
+        capture_result
     }
 
     async fn start_liveview(&mut self) -> Result<()> {

@@ -5,6 +5,7 @@ mod messages;
 mod panels;
 mod process_worker;
 mod session;
+mod session_health;
 mod slots;
 mod theme;
 
@@ -199,6 +200,17 @@ impl DubDslrApp {
                     self.panels.download_bytes = None;
                     self.error = Some(e);
                     self.status = "Capture échouée.".into();
+                }
+                UiMsg::SessionLost(e) => {
+                    self.disconnecting = false;
+                    self.connect.connecting = false;
+                    self.panels.shoot_busy = false;
+                    self.panels.download_bytes = None;
+                    self.panels.on_disconnect(&self.bridge);
+                    self.screen = Screen::Connect;
+                    self.error = Some(e);
+                    self.status =
+                        "Session caméra perdue — reconnectez (Wi-Fi / Remote).".into();
                 }
                 UiMsg::DownloadProgress { received } => {
                     self.panels.download_bytes = Some(received);

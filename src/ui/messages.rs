@@ -82,6 +82,8 @@ pub enum UiMsg {
         error: Option<String>,
     },
     CaptureFailed(String),
+    /// TCP/PTP session died — UI must return to the connect screen.
+    SessionLost(String),
     #[allow(dead_code)]
     DownloadProgress {
         received: usize,
