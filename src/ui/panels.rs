@@ -135,7 +135,7 @@ impl ControlPanels {
     fn show_shoot(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         // Right column stays on-screen: exposure + shutter. Preview fills the rest.
         egui::SidePanel::right("shoot_side")
-            .exact_width(288.0)
+            .exact_width(320.0)
             .resizable(false)
             .show_separator_line(true)
             .show_inside(ui, |ui| {
@@ -311,6 +311,10 @@ impl ControlPanels {
         ui.label(RichText::new(label).strong());
         ui.horizontal(|ui| {
             let step_w = 28.0;
+            let gap = ui.spacing().item_spacing.x;
+            // Reserve both steppers up front so ▶ is never clipped.
+            let combo_w = (ui.available_width() - 2.0 * step_w - 2.0 * gap).max(88.0);
+
             if ui
                 .add_enabled(!busy, egui::Button::new("◀").min_size(egui::vec2(step_w, 28.0)))
                 .clicked()
@@ -320,7 +324,6 @@ impl ControlPanels {
                 }
             }
 
-            let combo_w = (ui.available_width() - step_w - 8.0).max(96.0);
             ui.add_enabled_ui(!busy, |ui| {
                 egui::ComboBox::from_id_salt(format!("prop_{}", kind.as_str()))
                     .selected_text(RichText::new(&display).strong())

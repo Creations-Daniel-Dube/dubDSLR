@@ -319,8 +319,8 @@ fn apply_identity(panels: &mut ControlPanels, info: IdentityInfo) {
 pub fn run(backend: BackendKind, client_name: String) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 740.0])
-            .with_min_inner_size([800.0, 560.0])
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([1024.0, 680.0])
             .with_title("dubDSLR"),
         ..Default::default()
     };
