@@ -106,9 +106,10 @@ pub enum UiMsg {
     },
     DownloadFailed(String),
     PendingDismissed(u32),
+    /// Session was rebuilt — old RAW handles are invalid.
+    PendingCleared,
     /// TCP/PTP session died — UI must return to the connect screen.
     SessionLost(String),
-    #[allow(dead_code)]
     DownloadProgress {
         received: usize,
     },

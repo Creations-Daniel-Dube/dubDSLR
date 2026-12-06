@@ -4,9 +4,11 @@ pub const PTP_OC_OPEN_SESSION: u16 = 0x1002;
 pub const PTP_OC_CLOSE_SESSION: u16 = 0x1003;
 pub const PTP_OC_GET_OBJECT: u16 = 0x1009;
 pub const PTP_OC_GET_OBJECT_INFO: u16 = 0x1008;
+pub const PTP_OC_GET_THUMB: u16 = 0x100A;
 
 pub const EOS_OC_GET_OBJECT: u16 = 0x9104;
 pub const EOS_OC_GET_PARTIAL_OBJECT: u16 = 0x9107;
+pub const EOS_OC_GET_THUMB_EX: u16 = 0x910A;
 pub const EOS_OC_CAPTURE: u16 = 0x910F;
 pub const EOS_OC_SET_DEVICE_PROP_VALUE: u16 = 0x9110;
 pub const EOS_OC_SET_REMOTE_MODE: u16 = 0x9114;
@@ -23,7 +25,10 @@ pub const EOS_DPC_APERTURE: u32 = 0xD101;
 pub const EOS_DPC_SHUTTER: u32 = 0xD102;
 pub const EOS_DPC_ISO: u32 = 0xD103;
 pub const EOS_DPC_CAPTURE_DEST: u32 = 0xD11C;
+/// EvfOutputDevice: 0=off, 1=TFT, 2=PC, 3=TFT+PC.
 pub const EOS_DPC_LIVE_VIEW: u32 = 0xD1B0;
+/// EvfMode: 0=off, 1=on (needed on many mirrorless bodies).
+pub const EOS_DPC_EVF_MODE: u32 = 0xD1B1;
 
 pub const PTP_RC_OK: u16 = 0x2001;
 

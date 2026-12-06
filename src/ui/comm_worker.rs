@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use dubdslr::camera::Camera;
+use dubdslr::camera::{Camera, DownloadedObject};
 use dubdslr::discovery;
 use dubdslr::identity;
 use dubdslr::manager::{open_camera, BackendKind};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -18,6 +18,12 @@ struct LastConn {
     host: String,
     backend: BackendKind,
     name: String,
+}
+
+struct DownloadOutcome {
+    result: Result<DownloadedObject, String>,
+    resume_live: bool,
+    interval_ms: u64,
 }
 
 use super::messages::{CommCmd, ProcessJob, UiMsg};
@@ -48,14 +54,30 @@ pub fn spawn(
                 let live_running = Arc::new(AtomicBool::new(false));
                 let session_dead = Arc::new(AtomicBool::new(false));
                 let mut live_task: Option<JoinHandle<()>> = None;
+                let mut last_live_interval_ms: u64 = 200;
+                let mut download_done: Option<oneshot::Receiver<DownloadOutcome>> = None;
+                // 6D Wi-Fi sleeps after ~30–60s idle without KeepDeviceOn.
+                let mut keep_tick = tokio::time::interval(Duration::from_secs(8));
+                keep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                keep_tick.tick().await;
 
-                while let Some(cmd) = cmd_rx.recv().await {
-                    // Live poller may have reported a dead TCP link — drop the handle.
-                    if session_dead.swap(false, Ordering::SeqCst) {
-                        pause_live_poller(&live_running, &mut live_task).await;
-                        camera = None;
-                    }
-                    match cmd {
+                loop {
+                    tokio::select! {
+                        cmd = cmd_rx.recv() => {
+                            let Some(cmd) = cmd else { break };
+
+                            // Live poller / background download may have killed the TCP link.
+                            if session_dead.swap(false, Ordering::SeqCst) {
+                                pause_live_poller(&live_running, &mut live_task).await;
+                                let _ = recover_camera(
+                                    &mut camera,
+                                    &last_conn,
+                                    &ui_tx,
+                                    "Session coupée — reconnexion…",
+                                )
+                                .await;
+                            }
+                            match cmd {
                         CommCmd::Shutdown => {
                             pause_live_poller(&live_running, &mut live_task).await;
                             if let Some(cam) = camera.take() {
@@ -208,6 +230,8 @@ pub fn spawn(
                             }
                             // CRITICAL: never abort mid-PTP — wait for the poller to release
                             // the mutex between frames. Aborting mid-transaction kills TCP.
+                            let resume_live = live_task.is_some();
+                            let resume_interval = last_live_interval_ms;
                             pause_live_poller(&live_running, &mut live_task).await;
                             let _ = ui_tx.send(UiMsg::LivePaused);
                             let _ = ui_tx.send(UiMsg::Status(
@@ -268,6 +292,18 @@ pub fn spawn(
                                                     .into(),
                                             ));
                                         }
+                                    } else if resume_live {
+                                        if let Some(cam) = &camera {
+                                            tracing::info!("resuming live view after capture");
+                                            live_task = Some(spawn_live_poller(
+                                                cam.clone(),
+                                                ui_tx.clone(),
+                                                live_jpeg_in.clone(),
+                                                live_running.clone(),
+                                                session_dead.clone(),
+                                                resume_interval,
+                                            ));
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -292,64 +328,68 @@ pub fn spawn(
                                         } else {
                                             let _ = ui_tx.send(UiMsg::SessionLost(e));
                                         }
+                                    } else if resume_live {
+                                        if let Some(cam) = &camera {
+                                            live_task = Some(spawn_live_poller(
+                                                cam.clone(),
+                                                ui_tx.clone(),
+                                                live_jpeg_in.clone(),
+                                                live_running.clone(),
+                                                session_dead.clone(),
+                                                resume_interval,
+                                            ));
+                                        }
                                     }
                                 }
                             }
                         }
                         CommCmd::DownloadPending { handle } => {
+                            if download_done.is_some() {
+                                let _ = ui_tx.send(UiMsg::Status(
+                                    "Un téléchargement est déjà en cours…".into(),
+                                ));
+                                continue;
+                            }
                             if let Some(cam) = &camera {
+                                let resume_live = live_task.is_some();
+                                let interval_ms = last_live_interval_ms;
                                 pause_live_poller(&live_running, &mut live_task).await;
                                 let _ = ui_tx.send(UiMsg::Status(
-                                    "Téléchargement fichier complet (RAW peut prendre 30–90 s)…"
+                                    "Téléchargement en arrière-plan (RAW ~30–90 s)…"
                                         .into(),
                                 ));
                                 let cam = cam.clone();
-                                let result = {
-                                    let mut g = cam.lock().await;
-                                    g.download_pending(handle)
-                                        .await
-                                        .map_err(|e| e.to_string())
-                                };
-                                match result {
-                                    Ok(file) => {
-                                        let need_reconnect = !file.session_alive;
-                                        let _ = capture_job_tx.send(ProcessJob::DownloadedFile {
-                                            data: file.data,
-                                            suggested_name: file.suggested_name,
-                                        });
-                                        if need_reconnect {
-                                            camera = None;
-                                            if let Some(conn) = last_conn.clone() {
-                                                let _ = ui_tx.send(UiMsg::Status(
-                                                    "Fichier OK — reconnexion…".into(),
-                                                ));
-                                                match try_reconnect(&conn).await {
-                                                    Ok(cam) => {
-                                                        camera = Some(cam);
-                                                        let _ = ui_tx.send(UiMsg::Status(
-                                                            "Reconnecté après téléchargement.".into(),
-                                                        ));
-                                                    }
-                                                    Err(e) => {
-                                                        let _ = ui_tx.send(UiMsg::SessionLost(
-                                                            format!(
-                                                                "Fichier OK, Wi-Fi coupé ({e}). Reconnectez."
-                                                            ),
-                                                        ));
-                                                    }
-                                                }
+                                let ui = ui_tx.clone();
+                                let (done_tx, done_rx) = oneshot::channel();
+                                download_done = Some(done_rx);
+                                tokio::spawn(async move {
+                                    let (prog_tx, prog_rx) = std::sync::mpsc::channel::<usize>();
+                                    let ui_prog = ui.clone();
+                                    let _progress_thread = std::thread::Builder::new()
+                                        .name("dubdslr-dl-prog".into())
+                                        .spawn(move || {
+                                            while let Ok(n) = prog_rx.recv() {
+                                                let _ = ui_prog
+                                                    .send(UiMsg::DownloadProgress { received: n });
                                             }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let dead = is_session_dead(&e);
-                                        let _ = ui_tx.send(UiMsg::DownloadFailed(e.clone()));
-                                        if dead {
-                                            camera = None;
-                                            let _ = ui_tx.send(UiMsg::SessionLost(e));
-                                        }
-                                    }
-                                }
+                                        });
+
+                                    let result = {
+                                        let mut g = cam.lock().await;
+                                        g.set_download_progress(Some(prog_tx));
+                                        let r = g
+                                            .download_pending(handle)
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        g.set_download_progress(None);
+                                        r
+                                    };
+                                    let _ = done_tx.send(DownloadOutcome {
+                                        result,
+                                        resume_live,
+                                        interval_ms,
+                                    });
+                                });
                             }
                         }
                         CommCmd::DismissPending { handle } => {
@@ -377,63 +417,15 @@ pub fn spawn(
                         CommCmd::StartLive { interval_ms } => {
                             if let Some(cam) = &camera {
                                 pause_live_poller(&live_running, &mut live_task).await;
-                                live_running.store(true, Ordering::SeqCst);
-                                let cam = cam.clone();
-                                let ui = ui_tx.clone();
-                                let live_in = live_jpeg_in.clone();
-                                let running = live_running.clone();
-                                let dead_flag = session_dead.clone();
-                                let handle = tokio::spawn(async move {
-                                    {
-                                        let mut g = cam.lock().await;
-                                        if let Err(e) = g.start_liveview().await {
-                                            running.store(false, Ordering::SeqCst);
-                                            let msg = e.to_string();
-                                            if is_session_dead(&msg) {
-                                                dead_flag.store(true, Ordering::SeqCst);
-                                                let _ = ui.send(UiMsg::SessionLost(msg));
-                                            } else {
-                                                let _ = ui.send(UiMsg::LiveStarted(Err(msg)));
-                                            }
-                                            return;
-                                        }
-                                    }
-                                    let _ = ui.send(UiMsg::LiveStarted(Ok(())));
-
-                                    while running.load(Ordering::SeqCst) {
-                                        let frame = {
-                                            let mut g = cam.lock().await;
-                                            g.next_frame().await
-                                        };
-                                        match frame {
-                                            Ok(jpeg) => {
-                                                live_in.push(jpeg);
-                                            }
-                                            Err(e) => {
-                                                let msg = e.to_string();
-                                                let soft = msg.contains("not ready")
-                                                    || msg.contains("frame skipped")
-                                                    || msg.contains("CanonNotReady")
-                                                    || msg.contains("0xa102")
-                                                    || msg.contains("0xA102");
-                                                if is_session_dead(&msg) {
-                                                    running.store(false, Ordering::SeqCst);
-                                                    dead_flag.store(true, Ordering::SeqCst);
-                                                    let _ = ui.send(UiMsg::SessionLost(msg));
-                                                    break;
-                                                }
-                                                if !soft {
-                                                    let _ = ui.send(UiMsg::LiveError(msg));
-                                                }
-                                            }
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(
-                                            interval_ms.max(50),
-                                        ))
-                                        .await;
-                                    }
-                                });
-                                live_task = Some(handle);
+                                last_live_interval_ms = interval_ms.max(50);
+                                live_task = Some(spawn_live_poller(
+                                    cam.clone(),
+                                    ui_tx.clone(),
+                                    live_jpeg_in.clone(),
+                                    live_running.clone(),
+                                    session_dead.clone(),
+                                    last_live_interval_ms,
+                                ));
                             }
                         }
                         CommCmd::StopLive { keep_evf } => {
@@ -514,12 +506,221 @@ pub fn spawn(
                                 let _ = ui.send(UiMsg::IdentitySaved(result));
                             });
                         }
+                            }
+                        }
+                        _ = keep_tick.tick() => {
+                            if session_dead.swap(false, Ordering::SeqCst) {
+                                pause_live_poller(&live_running, &mut live_task).await;
+                                let _ = recover_camera(
+                                    &mut camera,
+                                    &last_conn,
+                                    &ui_tx,
+                                    "Session coupée — reconnexion…",
+                                )
+                                .await;
+                                continue;
+                            }
+                            if let Some(cam) = camera.clone() {
+                                let ping = match cam.try_lock() {
+                                    Ok(mut g) => {
+                                        g.keepalive().await.map_err(|e| e.to_string())
+                                    }
+                                    Err(_) => Ok(()),
+                                };
+                                if let Err(e) = ping {
+                                    if is_session_dead(&e) {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "keepalive: camera Wi-Fi dropped"
+                                        );
+                                        pause_live_poller(&live_running, &mut live_task)
+                                            .await;
+                                        let _ = recover_camera(
+                                            &mut camera,
+                                            &last_conn,
+                                            &ui_tx,
+                                            "Wi-Fi caméra endormi — reconnexion…",
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                        outcome = async {
+                            match download_done.as_mut() {
+                                Some(rx) => rx.await.ok(),
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            download_done = None;
+                            let Some(outcome) = outcome else { continue };
+                            match outcome.result {
+                                Ok(file) => {
+                                    let alive = file.session_alive;
+                                    let _ = ui_tx.send(UiMsg::Status(format!(
+                                        "Reçu {} ({} Ko) — décodage…",
+                                        file.suggested_name,
+                                        file.data.len() / 1024
+                                    )));
+                                    let _ = capture_job_tx.send(ProcessJob::DownloadedFile {
+                                        data: file.data,
+                                        suggested_name: file.suggested_name,
+                                    });
+                                    if !alive {
+                                        pause_live_poller(&live_running, &mut live_task)
+                                            .await;
+                                        let ok = recover_camera(
+                                            &mut camera,
+                                            &last_conn,
+                                            &ui_tx,
+                                            "Fichier OK — reconnexion après RAW…",
+                                        )
+                                        .await;
+                                        if !ok {
+                                            continue;
+                                        }
+                                    }
+                                    if outcome.resume_live {
+                                        if let Some(cam) = &camera {
+                                            tracing::info!(
+                                                "resuming live view after download"
+                                            );
+                                            live_task = Some(spawn_live_poller(
+                                                cam.clone(),
+                                                ui_tx.clone(),
+                                                live_jpeg_in.clone(),
+                                                live_running.clone(),
+                                                session_dead.clone(),
+                                                outcome.interval_ms,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let dead = is_session_dead(&e);
+                                    let _ = ui_tx.send(UiMsg::DownloadFailed(e.clone()));
+                                    if dead {
+                                        pause_live_poller(&live_running, &mut live_task)
+                                            .await;
+                                        let ok = recover_camera(
+                                            &mut camera,
+                                            &last_conn,
+                                            &ui_tx,
+                                            "Échec download — reconnexion…",
+                                        )
+                                        .await;
+                                        if !ok {
+                                            continue;
+                                        }
+                                    }
+                                    if outcome.resume_live {
+                                        if let Some(cam) = &camera {
+                                            live_task = Some(spawn_live_poller(
+                                                cam.clone(),
+                                                ui_tx.clone(),
+                                                live_jpeg_in.clone(),
+                                                live_running.clone(),
+                                                session_dead.clone(),
+                                                outcome.interval_ms,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 tracing::info!("comm worker stopped");
             });
         })
         .expect("spawn comm worker")
+}
+
+async fn recover_camera(
+    camera: &mut Option<Arc<Mutex<Box<dyn Camera>>>>,
+    last_conn: &Option<LastConn>,
+    ui_tx: &StdSender<UiMsg>,
+    status: &str,
+) -> bool {
+    *camera = None;
+    let Some(conn) = last_conn.clone() else {
+        let _ = ui_tx.send(UiMsg::SessionLost(
+            "Session caméra perdue — reconnectez.".into(),
+        ));
+        return false;
+    };
+    let _ = ui_tx.send(UiMsg::Status(status.into()));
+    match try_reconnect(&conn).await {
+        Ok(cam) => {
+            *camera = Some(cam);
+            let _ = ui_tx.send(UiMsg::PendingCleared);
+            let _ = ui_tx.send(UiMsg::Status("Reconnecté automatiquement.".into()));
+            tracing::info!("auto-reconnected");
+            true
+        }
+        Err(e) => {
+            let _ = ui_tx.send(UiMsg::SessionLost(e));
+            false
+        }
+    }
+}
+
+fn spawn_live_poller(
+    cam: Arc<Mutex<Box<dyn Camera>>>,
+    ui: StdSender<UiMsg>,
+    live_in: SharedLatest<Vec<u8>>,
+    running: Arc<AtomicBool>,
+    dead_flag: Arc<AtomicBool>,
+    interval_ms: u64,
+) -> JoinHandle<()> {
+    running.store(true, Ordering::SeqCst);
+    tokio::spawn(async move {
+        {
+            let mut g = cam.lock().await;
+            if let Err(e) = g.start_liveview().await {
+                running.store(false, Ordering::SeqCst);
+                let msg = e.to_string();
+                if is_session_dead(&msg) {
+                    dead_flag.store(true, Ordering::SeqCst);
+                    let _ = ui.send(UiMsg::SessionLost(msg));
+                } else {
+                    let _ = ui.send(UiMsg::LiveStarted(Err(msg)));
+                }
+                return;
+            }
+        }
+        let _ = ui.send(UiMsg::LiveStarted(Ok(())));
+
+        while running.load(Ordering::SeqCst) {
+            let frame = {
+                let mut g = cam.lock().await;
+                g.next_frame().await
+            };
+            match frame {
+                Ok(jpeg) => {
+                    live_in.push(jpeg);
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let soft = msg.contains("not ready")
+                        || msg.contains("frame skipped")
+                        || msg.contains("CanonNotReady")
+                        || msg.contains("0xa102")
+                        || msg.contains("0xA102");
+                    if is_session_dead(&msg) {
+                        running.store(false, Ordering::SeqCst);
+                        dead_flag.store(true, Ordering::SeqCst);
+                        let _ = ui.send(UiMsg::SessionLost(msg));
+                        break;
+                    }
+                    if !soft {
+                        let _ = ui.send(UiMsg::LiveError(msg));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(interval_ms.max(50))).await;
+        }
+    })
 }
 
 async fn try_reconnect(

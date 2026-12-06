@@ -383,6 +383,15 @@ impl Camera for CcapiBackend {
         ))
     }
 
+    async fn keepalive(&mut self) -> Result<()> {
+        if !self.connected {
+            return Err(Error::NotConnected);
+        }
+        // Cheap ping so the HTTP session / camera Wi-Fi stay awake.
+        let _ = self.get_json("/ver100").await;
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str {
         "ccapi"
     }

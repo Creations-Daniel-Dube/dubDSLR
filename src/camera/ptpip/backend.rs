@@ -26,6 +26,7 @@ pub struct PtpIpBackend {
     liveview: bool,
     /// RequestTransfer handles not yet downloaded / dismissed.
     open_transfers: Vec<PendingObject>,
+    download_progress: Option<std::sync::mpsc::Sender<usize>>,
 }
 
 impl PtpIpBackend {
@@ -37,6 +38,7 @@ impl PtpIpBackend {
             props: HashMap::new(),
             liveview: false,
             open_transfers: Vec::new(),
+            download_progress: None,
         }
     }
 
@@ -183,20 +185,21 @@ impl PtpIpBackend {
                 }
                 Err(e) => tracing::warn!(error = %e, attempt = i, "GetEvent during capture wait"),
             }
-            // After first object, linger for JPEG sibling (RAW+JPEG).
+            // After first object, briefly linger for a JPEG sibling (RAW+JPEG).
             if let Some(start) = found_at {
                 let has_jpeg = candidates
                     .iter()
                     .any(|(_, f)| ObjectKind::from_ptp_format(*f) == ObjectKind::Jpeg);
                 let waited = i.saturating_sub(start);
-                if has_jpeg && waited >= 6 {
+                if has_jpeg && waited >= 3 {
                     break;
                 }
-                if waited >= 14 {
+                // RAW-only bodies: don't wait long — vignette peek is enough.
+                if waited >= 5 {
                     break;
                 }
             }
-            sleep(Duration::from_millis(120)).await;
+            sleep(Duration::from_millis(80)).await;
         }
         if candidates.is_empty() {
             return Err(Error::PtpIp(
@@ -238,15 +241,102 @@ impl PtpIpBackend {
     }
 
     fn object_label(handle: u32, format: Option<u16>) -> String {
-        let kind = ObjectKind::from_ptp_format(format);
-        format!("IMG_{handle:08X}.{}", kind.extension())
+        format!(
+            "IMG_{handle:08X}.{}",
+            ObjectKind::extension_for_format(format)
+        )
     }
 
-    /// First ~2 MiB only — enough for CR2 embedded JPEG vignette.
-    async fn peek_preview(&mut self, handle: u32) -> Result<Option<Vec<u8>>> {
-        const PEEK: u32 = 2 * 1024 * 1024;
-        let chunk = self.get_partial(handle, 0, PEEK).await?;
-        Ok(crate::preview::jpeg_vignette(&chunk))
+    /// PTP format codes are unreliable on some bodies (EOS R CR3 → 0xB103).
+    /// Prefer file-magic when the first bytes are available.
+    async fn object_label_sniffed(&mut self, handle: u32, format: Option<u16>) -> String {
+        let ext = match format {
+            Some(0x3801) | Some(0x3804) => "JPG",
+            Some(0xB108) | Some(0xB10A) => "CR3",
+            // 0xB103 and unknown: sniff — EOS R often mislabels CR3 as CR2.
+            _ => match self.get_partial(handle, 0, 64).await {
+                Ok(head) => crate::preview::sniff_extension(&head)
+                    .unwrap_or_else(|| ObjectKind::extension_for_format(format)),
+                Err(_) => ObjectKind::extension_for_format(format),
+            },
+        };
+        format!("IMG_{handle:08X}.{ext}")
+    }
+
+    async fn get_thumb_jpeg(&mut self, handle: u32) -> Result<Option<Vec<u8>>> {
+        for opcode in [PTP_OC_GET_THUMB, EOS_OC_GET_THUMB_EX] {
+            match self
+                .session()?
+                .transaction(opcode, super::framing::DATA_PHASE_NO, &[handle], None)
+                .await
+            {
+                Ok((_, blob)) if blob.len() >= 40 * 1024 && blob.starts_with(&[0xFF, 0xD8]) => {
+                    tracing::info!(handle, opcode = format!("0x{opcode:04x}"), bytes = blob.len(), "thumb OK");
+                    return Ok(Some(blob));
+                }
+                Ok((_, blob)) if !blob.is_empty() => {
+                    if let Some(j) = crate::preview::jpeg_vignette(&blob) {
+                        if j.len() >= 40 * 1024 {
+                            return Ok(Some(j));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::debug!(error = %e, opcode = format!("0x{opcode:04x}"), "GetThumb skipped"),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Progressive peek — stop when a usable (≥40 Ko) JPEG / CR3 PRVW is found.
+    async fn peek_preview(&mut self, handle: u32, format: Option<u16>) -> Result<Option<Vec<u8>>> {
+        // Prefer camera thumbnail when available (fast, good quality).
+        if let Ok(Some(thumb)) = self.get_thumb_jpeg(handle).await {
+            return Ok(Some(thumb));
+        }
+
+        let mut data = Vec::new();
+        // EOS R CR3: PRVW JPEG ≈255 Ko starts ~94 Ko in → need ≥360 Ko in the first read.
+        // First chunk 256 Ko was too short and left only the 12 Ko EXIF thumb.
+        let _ = format;
+        let chunks: &[u32] = &[512 * 1024, 512 * 1024, 1024 * 1024, 1024 * 1024];
+        for &want in chunks {
+            let chunk = self.get_partial(handle, data.len() as u32, want).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let n = chunk.len();
+            data.extend_from_slice(&chunk);
+            if let Some(jpeg) = crate::preview::jpeg_vignette(&data) {
+                if jpeg.len() >= 40 * 1024 {
+                    tracing::info!(
+                        handle,
+                        peeked = data.len(),
+                        jpeg = jpeg.len(),
+                        "vignette found"
+                    );
+                    return Ok(Some(jpeg));
+                }
+                tracing::debug!(
+                    handle,
+                    peeked = data.len(),
+                    jpeg = jpeg.len(),
+                    "vignette still too small — peek more"
+                );
+            }
+            if (n as u32) < want {
+                break;
+            }
+            // Cap peek so we don't pull a whole CR3 for preview.
+            if data.len() >= 4 * 1024 * 1024 {
+                break;
+            }
+        }
+        // Last resort: accept whatever we have (may be the tiny EXIF thumb).
+        Ok(crate::preview::jpeg_vignette(&data).or_else(|| {
+            // Force fallback scan even after Incomplete PRVW miss at EOF of peek.
+            crate::preview::jpeg_vignette_allow_small(&data)
+        }))
     }
 
     async fn set_device_prop_retry(&mut self, prop: u32, value: u32, tries: usize) -> Result<()> {
@@ -353,6 +443,9 @@ impl PtpIpBackend {
                         total = data.len(),
                         "download progress"
                     );
+                    if let Some(tx) = &self.download_progress {
+                        let _ = tx.send(data.len());
+                    }
                     if preview.is_none() && data.len() >= 512 * 1024 {
                         preview = crate::preview::jpeg_vignette(&data);
                         if preview.is_some() {
@@ -375,6 +468,8 @@ impl PtpIpBackend {
                         chunks_since_keepalive = 0;
                         let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
                     }
+                    // Tiny yield — reduces 6D Wi-Fi stack overload on long RAW pulls.
+                    sleep(Duration::from_millis(3)).await;
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -466,35 +561,39 @@ impl PtpIpBackend {
 
         let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
 
-        // BOTH keeps a copy on the card; we only pull a JPEG preview over Wi-Fi.
-        if let Err(e) = self
-            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 8)
+        // 6D + EVF: BOTH almost always returns DeviceBusy and burns ~5s of retries.
+        // HOST is fast and still delivers RequestTransfer for the preview/RAW queue.
+        if self.liveview {
+            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 3)
+                .await?;
+        } else if let Err(e) = self
+            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 2)
             .await
         {
             tracing::warn!(error = %e, "capture dest BOTH failed; trying HOST");
-            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 8)
+            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 3)
                 .await?;
         }
         let _ = self.poll_events().await;
 
         let _ = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[1, 0], 5)
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[1, 0], 3)
             .await;
-        sleep(Duration::from_millis(250)).await;
+        sleep(Duration::from_millis(120)).await;
         if let Err(e) = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 0], 5)
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 0], 3)
             .await
         {
             tracing::warn!(error = %e, "full press with AF failed; trying without AF");
-            self.no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 1], 5)
+            self.no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 1], 3)
                 .await?;
         }
-        sleep(Duration::from_millis(400)).await;
+        sleep(Duration::from_millis(200)).await;
         let _ = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[2], 3)
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[2], 2)
             .await;
         let _ = self
-            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[1], 3)
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[1], 2)
             .await;
 
         let objects = match self.wait_capture_objects(80).await {
@@ -558,10 +657,11 @@ impl PtpIpBackend {
             }
             if preview_jpeg.is_none() && session_alive {
                 tracing::info!(handle, "peeking RAW for embedded JPEG vignette");
-                match self.peek_preview(handle).await {
+                match self.peek_preview(handle, format).await {
                     Ok(Some(jpeg)) => {
                         preview_jpeg = Some(jpeg);
-                        suggested_name = Self::object_label(handle, Some(0x3801));
+                        suggested_name =
+                            format!("IMG_{handle:08X}_preview.JPG");
                     }
                     Ok(None) => {}
                     Err(e) if Self::is_fatal_transport(&e) => {
@@ -571,11 +671,21 @@ impl PtpIpBackend {
                     Err(e) => tracing::warn!(error = %e, "RAW peek failed"),
                 }
             }
+            let name = if session_alive {
+                self.object_label_sniffed(handle, format).await
+            } else {
+                Self::object_label(handle, format)
+            };
+            let kind = match name.rsplit_once('.') {
+                Some((_, "CR3")) | Some((_, "CR2")) => ObjectKind::Raw,
+                Some((_, "JPG")) => ObjectKind::Jpeg,
+                _ => kind,
+            };
             let obj = PendingObject {
                 handle,
                 format,
                 kind,
-                name: Self::object_label(handle, format),
+                name,
                 size_hint: None,
             };
             tracing::info!(
@@ -597,7 +707,9 @@ impl PtpIpBackend {
 
         if session_alive {
             match self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
-                Ok(_) => self.liveview = false,
+                Ok(_) => {
+                    // Keep EVF flag so a following StartLive just resumes polling.
+                }
                 Err(e) if Self::is_fatal_transport(&e) => {
                     self.drop_session();
                     session_alive = false;
@@ -737,21 +849,44 @@ impl Camera for PtpIpBackend {
             "on-demand download starting"
         );
         let (data, _) = self.download_object(handle).await?;
-        let mut session_alive = self.transfer_complete_soft(handle).await?;
         self.open_transfers.retain(|p| p.handle != handle);
 
-        if session_alive {
-            if let Err(e) = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
-                if Self::is_fatal_transport(&e) {
+        // PTP ObjectFormat is often wrong / missing over Wi-Fi (EOS R CR3 reported as CR2).
+        // Sniff magic so the Save dialog offers IMG_….CR3.
+        let suggested_name = crate::preview::correct_filename(&meta.name, &data);
+        if suggested_name != meta.name {
+            tracing::info!(
+                from = %meta.name,
+                to = %suggested_name,
+                "corrected extension from file magic"
+            );
+        }
+
+        // Skip TransferComplete after a full Wi-Fi RAW pull — on the 6D it frequently
+        // tears down TCP right after the last byte. The object is already fully fetched.
+        let mut session_alive = true;
+        if self.session.is_some() {
+            match self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
+                Ok(_) => {
+                    tracing::info!(handle, "download done — session still alive");
+                }
+                Err(e) if Self::is_fatal_transport(&e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "session died at end of download — data is complete, will reconnect"
+                    );
                     self.drop_session();
                     session_alive = false;
                 }
+                Err(e) => tracing::debug!(error = %e, "post-download keepalive soft fail"),
             }
+        } else {
+            session_alive = false;
         }
 
         Ok(DownloadedObject {
             data,
-            suggested_name: meta.name,
+            suggested_name,
             session_alive,
         })
     }
@@ -767,13 +902,30 @@ impl Camera for PtpIpBackend {
     }
 
     async fn start_liveview(&mut self) -> Result<()> {
-        // Output to host (PC). BOTH also works; HOST is typical for remote EVF.
-        self.set_device_prop(EOS_DPC_LIVE_VIEW, LV_OUTPUT_HOST)
-            .await?;
+        // Mirrorless (R / R5…): enable EvfMode first; harmless if unsupported.
+        match self.set_device_prop_retry(EOS_DPC_EVF_MODE, 1, 3).await {
+            Ok(()) => tracing::info!("EvfMode=on"),
+            Err(e) => tracing::debug!(error = %e, "EvfMode set skipped"),
+        }
         let _ = self.poll_events().await;
-        sleep(Duration::from_millis(200)).await;
-        // InitiateViewfinder is used on some USB paths; over Wi-Fi PTP/IP the 6D
-        // often returns 0x2005 OperationNotSupported — ignore and continue.
+
+        // Critical for EOS R over PTP/IP: PC-only (2) often returns 0xa102 forever.
+        // TFT+PC (3) is what gphoto2 confirmed working on R / R5 Wi-Fi.
+        // 6D also accepts BOTH for live view.
+        if let Err(e) = self
+            .set_device_prop_retry(EOS_DPC_LIVE_VIEW, LV_OUTPUT_BOTH, 5)
+            .await
+        {
+            tracing::warn!(error = %e, "EVF TFT+PC failed; trying PC-only");
+            self.set_device_prop_retry(EOS_DPC_LIVE_VIEW, LV_OUTPUT_HOST, 5)
+                .await?;
+        } else {
+            tracing::info!("EVF output = TFT+PC (required on many R bodies over Wi-Fi)");
+        }
+        let _ = self.poll_events().await;
+        sleep(Duration::from_millis(300)).await;
+
+        // InitiateViewfinder: optional; 6D Wi-Fi often returns 0x2005.
         match self
             .session()?
             .no_data(EOS_OC_INITIATE_VIEWFINDER, &[])
@@ -787,8 +939,9 @@ impl Camera for PtpIpBackend {
             }
             Err(e) => tracing::warn!(error = %e, "InitiateViewfinder failed (continuing)"),
         }
-        sleep(Duration::from_millis(300)).await;
+        sleep(Duration::from_millis(500)).await;
         let _ = self.poll_events().await;
+        let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
         self.liveview = true;
         tracing::info!("live view started");
         Ok(())
@@ -814,7 +967,8 @@ impl Camera for PtpIpBackend {
         }
         // Same Canon quirk as GetEvent: Data Phase must be No Data (1).
         // Never fall back to DATA_PHASE_GET — it aborts the TCP session on the 6D.
-        for attempt in 0..8 {
+        // R bodies over Wi-Fi often need ~1s per frame; allow more settle attempts.
+        for attempt in 0..12 {
             let data = self
                 .session()?
                 .transaction(
@@ -843,15 +997,49 @@ impl Camera for PtpIpBackend {
                 }
                 Err(Error::PtpResponse { code: 0x2019, .. })
                 | Err(Error::PtpResponse { code: 0xA102, .. }) => {
-                    // DeviceBusy / CanonNotReady — normal while EVF catches up.
-                    tracing::trace!(attempt, "live view frame not ready yet");
+                    // DeviceBusy / CanonNotReady — common until EVF output is correct.
+                    if attempt == 0 || attempt == 5 {
+                        tracing::debug!(attempt, "live view frame not ready (0x2019/0xa102)");
+                    }
                 }
                 Err(e) => return Err(e),
             }
-            sleep(Duration::from_millis(80)).await;
+            sleep(Duration::from_millis(100)).await;
         }
         // Soft signal for the UI loop: do not treat as a red-banner failure.
         Err(Error::PtpIp("live view: frame skipped (camera not ready)".into()))
+    }
+
+    async fn keepalive(&mut self) -> Result<()> {
+        if self.session.is_none() {
+            return Err(Error::NotConnected);
+        }
+        // KeepDeviceOn + light GetEvent — stops 6D Wi-Fi auto-sleep while idle.
+        match self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
+            Ok(_) => {}
+            Err(e) if Self::is_fatal_transport(&e) => {
+                self.drop_session();
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "KeepDeviceOn soft fail");
+            }
+        }
+        match self.poll_events().await {
+            Ok(_) => Ok(()),
+            Err(e) if Self::is_fatal_transport(&e) => {
+                self.drop_session();
+                Err(e)
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "keepalive GetEvent soft fail");
+                Ok(())
+            }
+        }
+    }
+
+    fn set_download_progress(&mut self, sink: Option<std::sync::mpsc::Sender<usize>>) {
+        self.download_progress = sink;
     }
 
     fn backend_name(&self) -> &'static str {

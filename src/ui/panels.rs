@@ -281,16 +281,8 @@ impl ControlPanels {
                     std::thread::Builder::new()
                         .name("dubdslr-save".into())
                         .spawn(move || {
-                            let dlg = rfd::FileDialog::new()
-                                .set_file_name(&suggested)
-                                .add_filter("JPEG", &["jpg", "jpeg"]);
-                            if let Some(path) = dlg.save_file() {
-                                if let Err(e) = std::fs::write(&path, &bytes) {
-                                    tracing::error!(error = %e, "save preview");
-                                } else {
-                                    tracing::info!(path = %path.display(), "saved preview");
-                                }
-                            }
+                            // Dialogue avec photos/ comme dossier par défaut.
+                            let _ = dubdslr::save_dialog(&suggested, &bytes);
                         })
                         .ok();
                 }

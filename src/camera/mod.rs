@@ -26,6 +26,10 @@ pub trait Camera: Send {
     async fn start_liveview(&mut self) -> Result<()>;
     async fn stop_liveview(&mut self) -> Result<()>;
     async fn next_frame(&mut self) -> Result<Vec<u8>>;
+    /// Prevent camera Wi-Fi / auto-power-off while the session is idle.
+    async fn keepalive(&mut self) -> Result<()>;
+    /// Optional sink for byte-count progress during `download_pending`.
+    fn set_download_progress(&mut self, _sink: Option<std::sync::mpsc::Sender<usize>>) {}
     fn backend_name(&self) -> &'static str;
     fn target(&self) -> &str;
 }

@@ -235,16 +235,17 @@ fn show_setup_guide(ui: &mut egui::Ui) {
             guide_card(
                 ui,
                 "CCAPI",
-                "HTTP :8080/ccapi — EOS R et boîtiers récents avec Camera Control API",
+                "HTTP :8080/ccapi — RP, R5/R6/R7/R8/R10… (pas l’EOS R 2018)",
                 &[
-                    "Activez le Wi‑Fi distant / Camera Control API dans le menu (selon le firmware).",
-                    "Joignez le même réseau que le PC (ou l’AP de la caméra).",
-                    "Dans dubDSLR : IP de la caméra, Backend = Auto ou CCAPI, puis Connecter.",
+                    "L’EOS R (2018) n’a pas CCAPI : utilisez PTP/IP ci‑dessus (comme la 6D).",
+                    "Sur un boîtier compatible : activez d’abord CCAPI une fois via l’outil Canon (USB + compte développeur).",
+                    "Ensuite seulement : Wi‑Fi → Camera Control API apparaît dans le menu.",
+                    "Ajoutez une connexion (assistant), même réseau que le PC, puis dans dubDSLR : Backend = Auto ou CCAPI.",
                     "Aucun appairage GUID n’est requis pour CCAPI.",
                 ],
                 &[
-                    "Si Auto ne trouve pas CCAPI, forcez Backend = CCAPI.",
-                    "Vérifiez que le port 8080 n’est pas bloqué par le pare-feu.",
+                    "Sans activation USB, l’entrée « Camera Control API » n’existe pas dans le menu.",
+                    "Si Auto ne trouve pas CCAPI, forcez Backend = PTP/IP (EOS R / 6D).",
                 ],
             );
 

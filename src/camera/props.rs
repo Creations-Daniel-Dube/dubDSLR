@@ -64,14 +64,27 @@ impl ObjectKind {
     pub fn from_ptp_format(format: Option<u16>) -> Self {
         match format {
             Some(0x3801) | Some(0x3804) => Self::Jpeg, // Exif/JPEG, JFIF
-            Some(0xB103) | Some(0xB108) | Some(0xB10A) => Self::Raw, // CR2 / CR3-ish
+            Some(0xB103) => Self::Raw,                 // CR2
+            Some(0xB108) | Some(0xB10A) => Self::Raw,  // CR3
             _ => Self::Other,
+        }
+    }
+
+    /// File extension from PTP ObjectFormat (CR2 vs CR3).
+    pub fn extension_for_format(format: Option<u16>) -> &'static str {
+        match format {
+            Some(0x3801) | Some(0x3804) => "JPG",
+            Some(0xB103) => "CR2",
+            Some(0xB108) | Some(0xB10A) => "CR3",
+            _ => "BIN",
         }
     }
 
     pub fn extension(self) -> &'static str {
         match self {
             Self::Jpeg => "JPG",
+            // Prefer CR3 only when format unknown and kind is Raw — callers should
+            // use `extension_for_format` when the PTP code is available.
             Self::Raw => "CR2",
             Self::Other => "BIN",
         }
@@ -83,6 +96,10 @@ impl ObjectKind {
             Self::Raw => "RAW",
             Self::Other => "fichier",
         }
+    }
+
+    pub fn is_cr3(format: Option<u16>) -> bool {
+        matches!(format, Some(0xB108) | Some(0xB10A))
     }
 }
 

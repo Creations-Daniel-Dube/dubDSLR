@@ -224,22 +224,16 @@ impl DubDslrApp {
                             .update_from_rgba(ctx, "capture", &frame);
                     }
                     self.error = error;
-                    self.status = format!("Téléchargé — {name} ({kb} Ko)");
+                    self.status = format!(
+                        "Téléchargé — {name} ({kb} Ko) — choisissez où enregistrer…"
+                    );
                     let suggested = name.clone();
                     std::thread::Builder::new()
                         .name("dubdslr-save-full".into())
                         .spawn(move || {
-                            let mut dlg = rfd::FileDialog::new().set_file_name(&suggested);
-                            if suggested.to_ascii_lowercase().ends_with(".cr2") {
-                                dlg = dlg.add_filter("Canon RAW", &["cr2"]);
-                            }
-                            dlg = dlg.add_filter("JPEG", &["jpg", "jpeg"]);
-                            if let Some(path) = dlg.save_file() {
-                                if let Err(e) = std::fs::write(&path, &data) {
-                                    tracing::error!(error = %e, "save download");
-                                } else {
-                                    tracing::info!(path = %path.display(), "saved download");
-                                }
+                            // Dialogue : dossier photos/ par défaut, renommage possible.
+                            if let Some(path) = dubdslr::save_dialog(&suggested, &data) {
+                                tracing::info!(path = %path.display(), "saved download");
                             }
                         })
                         .ok();
@@ -255,6 +249,9 @@ impl DubDslrApp {
                     if self.panels.download_busy == Some(handle) {
                         self.panels.download_busy = None;
                     }
+                }
+                UiMsg::PendingCleared => {
+                    self.panels.pending.clear();
                 }
                 UiMsg::SessionLost(e) => {
                     self.disconnecting = false;
