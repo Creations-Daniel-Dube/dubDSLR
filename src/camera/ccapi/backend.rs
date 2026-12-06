@@ -197,6 +197,7 @@ impl CcapiBackend {
             data,
             suggested_name,
             preview_jpeg,
+            session_alive: true,
         })
     }
 }

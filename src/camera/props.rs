@@ -59,4 +59,6 @@ pub struct CaptureResult {
     pub suggested_name: String,
     /// Optional JPEG suitable for on-screen vignette (extracted early from RAW if needed).
     pub preview_jpeg: Option<Vec<u8>>,
+    /// False when the camera closed TCP after the transfer (common on 6D Wi-Fi + CR2).
+    pub session_alive: bool,
 }

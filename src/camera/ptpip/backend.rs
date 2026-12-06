@@ -281,23 +281,17 @@ impl PtpIpBackend {
 
     /// Chunked download (Wi-Fi friendly) + early JPEG vignette from the first megabytes.
     async fn download_object(&mut self, handle: u32) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        const CHUNK: u32 = 512 * 1024;
-        const PREVIEW_SCAN: u32 = 3 * 1024 * 1024;
+        // Keep chunks ≤1 MiB — larger GetPartialObject bursts make Canon Wi-Fi drop TCP.
+        const CHUNK: u32 = 256 * 1024;
 
-        // Fast path: try a full GetObject first only for small/unknown — CR2 on 6D is ~20MB+
-        // so we prefer partial chunks with progress.
         let mut data = Vec::new();
         let mut offset: u32 = 0;
         let mut preview = None;
         let mut last_err = None;
+        let mut chunks_since_keepalive = 0u32;
 
         loop {
-            let want = if offset == 0 {
-                PREVIEW_SCAN.min(CHUNK * 4)
-            } else {
-                CHUNK
-            };
-            match self.get_partial(handle, offset, want).await {
+            match self.get_partial(handle, offset, CHUNK).await {
                 Ok(chunk) if chunk.is_empty() => break,
                 Ok(chunk) => {
                     let n = chunk.len() as u32;
@@ -310,7 +304,7 @@ impl PtpIpBackend {
                         total = data.len(),
                         "download progress"
                     );
-                    if preview.is_none() {
+                    if preview.is_none() && data.len() >= 512 * 1024 {
                         preview = crate::preview::jpeg_vignette(&data);
                         if preview.is_some() {
                             tracing::info!(
@@ -320,12 +314,17 @@ impl PtpIpBackend {
                         }
                     }
                     // Short read ⇒ end of object.
-                    if n < want {
+                    if n < CHUNK {
                         break;
                     }
                     // Safety cap (60 MiB) — avoids infinite loops on weird firmware.
                     if data.len() > 60 * 1024 * 1024 {
                         break;
+                    }
+                    chunks_since_keepalive += 1;
+                    if chunks_since_keepalive >= 8 {
+                        chunks_since_keepalive = 0;
+                        let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
                     }
                 }
                 Err(e) => {
@@ -479,10 +478,46 @@ impl PtpIpBackend {
             "starting download (chunked; RAW can take 30–90s on Wi-Fi)"
         );
         let (data, preview_jpeg) = self.download_object(handle).await?;
-        let _ = self
+
+        // TransferComplete often trips early-eof on 6D after a big CR2 — never fail the shot.
+        let mut session_alive = true;
+        match self
             .session()?
             .no_data(EOS_OC_TRANSFER_COMPLETE, &[handle])
-            .await;
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if Self::is_fatal_transport(&e) => {
+                tracing::warn!(
+                    error = %e,
+                    "TransferComplete closed the Wi-Fi link — capture data is OK"
+                );
+                self.drop_session();
+                session_alive = false;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "TransferComplete ignored");
+            }
+        }
+
+        // Soft health probe — large RAW downloads frequently kill the 6D TCP session.
+        if session_alive {
+            match self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
+                Ok(_) => {
+                    // Mirror may have exited EVF during the shutter; clear stale flag.
+                    self.liveview = false;
+                }
+                Err(e) if Self::is_fatal_transport(&e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "session died after download — will reconnect"
+                    );
+                    self.drop_session();
+                    session_alive = false;
+                }
+                Err(e) => tracing::debug!(error = %e, "post-download keepalive soft fail"),
+            }
+        }
 
         let suggested_name = if data.starts_with(&[0xFF, 0xD8]) || format == Some(0x3801) {
             format!("IMG_{handle:08X}.JPG")
@@ -499,6 +534,7 @@ impl PtpIpBackend {
             data,
             suggested_name,
             preview_jpeg,
+            session_alive,
         })
     }
 }

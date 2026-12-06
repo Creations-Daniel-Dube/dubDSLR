@@ -9,9 +9,16 @@ use std::time::Duration;
 use dubdslr::camera::Camera;
 use dubdslr::discovery;
 use dubdslr::identity;
-use dubdslr::manager::open_camera;
+use dubdslr::manager::{open_camera, BackendKind};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
+
+#[derive(Clone)]
+struct LastConn {
+    host: String,
+    backend: BackendKind,
+    name: String,
+}
 
 use super::messages::{CommCmd, ProcessJob, UiMsg};
 use super::session::IdentityInfo;
@@ -37,6 +44,7 @@ pub fn spawn(
             rt.block_on(async move {
                 tracing::info!("comm worker started");
                 let mut camera: Option<Arc<Mutex<Box<dyn Camera>>>> = None;
+                let mut last_conn: Option<LastConn> = None;
                 let live_running = Arc::new(AtomicBool::new(false));
                 let session_dead = Arc::new(AtomicBool::new(false));
                 let mut live_task: Option<JoinHandle<()>> = None;
@@ -103,6 +111,11 @@ pub fn spawn(
                                         let g = cam.lock().await;
                                         (g.backend_name().to_string(), g.target().to_string())
                                     };
+                                    last_conn = Some(LastConn {
+                                        host: host.clone(),
+                                        backend,
+                                        name: name.clone(),
+                                    });
                                     camera = Some(cam);
                                     let _ = ui_tx.send(UiMsg::Connected {
                                         backend: backend_name,
@@ -209,6 +222,7 @@ pub fn spawn(
                             };
                             match result {
                                 Ok(shot) => {
+                                    let need_reconnect = !shot.session_alive;
                                     let _ = ui_tx.send(UiMsg::Status(format!(
                                         "Traitement vignette — {} ({} Ko)…",
                                         shot.suggested_name,
@@ -219,13 +233,76 @@ pub fn spawn(
                                         suggested_name: shot.suggested_name,
                                         preview_jpeg: shot.preview_jpeg,
                                     });
+                                    if need_reconnect {
+                                        // 6D often drops Wi-Fi after a ~20 Mo CR2 — reconnect quietly.
+                                        camera = None;
+                                        if let Some(conn) = last_conn.clone() {
+                                            let _ = ui_tx.send(UiMsg::Status(
+                                                "Capture OK — reconnexion Wi-Fi…".into(),
+                                            ));
+                                            match try_reconnect(&conn).await {
+                                                Ok(cam) => {
+                                                    let (backend_name, target) = {
+                                                        let g = cam.lock().await;
+                                                        (
+                                                            g.backend_name().to_string(),
+                                                            g.target().to_string(),
+                                                        )
+                                                    };
+                                                    camera = Some(cam);
+                                                    let _ = ui_tx.send(UiMsg::Status(format!(
+                                                        "Reconnecté — {backend_name} @ {target}"
+                                                    )));
+                                                    tracing::info!(
+                                                        "auto-reconnected after RAW download"
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        error = %e,
+                                                        "auto-reconnect after capture failed"
+                                                    );
+                                                    let _ = ui_tx.send(UiMsg::SessionLost(
+                                                        format!(
+                                                            "Capture OK, mais Wi-Fi coupé ({e}). Reconnectez."
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            let _ = ui_tx.send(UiMsg::SessionLost(
+                                                "Capture OK, mais session Wi-Fi coupée. Reconnectez."
+                                                    .into(),
+                                            ));
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     let dead = is_session_dead(&e);
                                     let _ = ui_tx.send(UiMsg::CaptureFailed(e.clone()));
                                     if dead {
                                         camera = None;
-                                        let _ = ui_tx.send(UiMsg::SessionLost(e));
+                                        // Try one reconnect before kicking the UI out.
+                                        if let Some(conn) = last_conn.clone() {
+                                            let _ = ui_tx.send(UiMsg::Status(
+                                                "Session coupée — tentative de reconnexion…".into(),
+                                            ));
+                                            match try_reconnect(&conn).await {
+                                                Ok(cam) => {
+                                                    camera = Some(cam);
+                                                    let _ = ui_tx.send(UiMsg::Status(
+                                                        "Reconnecté après erreur de capture.".into(),
+                                                    ));
+                                                }
+                                                Err(re) => {
+                                                    let _ = ui_tx.send(UiMsg::SessionLost(
+                                                        format!("{e} (reconnexion: {re})"),
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            let _ = ui_tx.send(UiMsg::SessionLost(e));
+                                        }
                                     }
                                 }
                             }
@@ -376,6 +453,23 @@ pub fn spawn(
             });
         })
         .expect("spawn comm worker")
+}
+
+async fn try_reconnect(
+    conn: &LastConn,
+) -> Result<Arc<Mutex<Box<dyn Camera>>>, String> {
+    // Brief pause — 6D Wi-Fi needs a moment after closing the previous TCP.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let id = tokio::task::spawn_blocking({
+        let name = conn.name.clone();
+        move || identity::load_or_create(&name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    open_camera(&conn.host, conn.backend, id)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Stop the live poller without aborting mid-PTP transaction.
