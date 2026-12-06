@@ -208,8 +208,27 @@ impl JobBridge {
                         ctx.request_repaint();
                     }
                     Err(e) => {
-                        let _ = tx.send(UiMsg::LiveError(e.to_string()));
-                        ctx.request_repaint();
+                        let msg = e.to_string();
+                        let soft = msg.contains("not ready")
+                            || msg.contains("frame skipped")
+                            || msg.contains("CanonNotReady")
+                            || msg.contains("0xa102")
+                            || msg.contains("0xA102");
+                        let fatal = msg.contains("early eof")
+                            || msg.contains("10053")
+                            || msg.contains("10054")
+                            || msg.contains("coupée")
+                            || msg.contains("abandonnée")
+                            || msg.contains("not connected")
+                            || msg.contains("NotConnected");
+                        if !soft {
+                            let _ = tx.send(UiMsg::LiveError(msg));
+                            ctx.request_repaint();
+                        }
+                        if fatal {
+                            running.store(false, Ordering::SeqCst);
+                            break;
+                        }
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(50))).await;

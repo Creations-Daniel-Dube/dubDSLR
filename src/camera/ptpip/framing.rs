@@ -56,15 +56,37 @@ pub async fn write_packet(stream: &mut TcpStream, packet: &Packet) -> Result<()>
 
 pub async fn read_packet(stream: &mut TcpStream) -> Result<Packet> {
     let mut hdr = [0u8; 8];
-    stream.read_exact(&mut hdr).await?;
+    stream.read_exact(&mut hdr).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::PtpIp(
+                "connexion TCP coupée par la caméra (early eof) pendant la lecture PTP/IP"
+                    .into(),
+            )
+        } else {
+            Error::Io(e)
+        }
+    })?;
     let len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
     let packet_type = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
     if len < 8 {
         return Err(Error::PtpIp(format!("invalid packet length {len}")));
     }
+    if len > 64 * 1024 * 1024 {
+        return Err(Error::PtpIp(format!(
+            "packet length trop grande ({len}) — flux PTP/IP corrompu"
+        )));
+    }
     let mut payload = vec![0u8; len - 8];
     if !payload.is_empty() {
-        stream.read_exact(&mut payload).await?;
+        stream.read_exact(&mut payload).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::PtpIp(format!(
+                    "early eof en lisant payload type={packet_type} len={len}"
+                ))
+            } else {
+                Error::Io(e)
+            }
+        })?;
     }
     Ok(Packet {
         packet_type,
@@ -100,11 +122,14 @@ pub fn ptp_response_name(code: u16) -> &'static str {
         0x2001 => "OK",
         0x2002 => "GeneralError",
         0x2003 => "SessionNotOpen",
-        0x2005 => "InvalidTransactionID",
+        0x2004 => "InvalidTransactionID",
+        0x2005 => "OperationNotSupported",
+        0x2006 => "ParameterNotSupported",
         0x2019 => "DeviceBusy",
         0x201D => "InvalidDevicePropValue",
         0x201E => "InvalidParameter",
         0xA001 => "UnknownVendor",
+        0xA102 => "CanonNotReady",
         _ => "Unknown",
     }
 }

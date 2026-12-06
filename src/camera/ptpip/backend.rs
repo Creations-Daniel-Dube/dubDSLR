@@ -40,23 +40,20 @@ impl PtpIpBackend {
     }
 
     async fn poll_events(&mut self) -> Result<Vec<EosEvent>> {
+        // Canon GetEvent (0x9116) must use Data Phase = No Data (1), then still
+        // returns Start_Data + End_Data. Using DATA_PHASE_GET closes the TCP
+        // session on bodies like the 6D ("early eof").
         let data = {
             let session = self.session()?;
-            // Canon often accepts NO data-phase hint and still returns a payload.
-            match session.get_data(EOS_OC_GET_EVENT, &[]).await {
-                Ok(d) => d,
-                Err(_) => {
-                    session
-                        .transaction(
-                            EOS_OC_GET_EVENT,
-                            super::framing::DATA_PHASE_NO,
-                            &[],
-                            None,
-                        )
-                        .await?
-                        .1
-                }
-            }
+            session
+                .transaction(
+                    EOS_OC_GET_EVENT,
+                    super::framing::DATA_PHASE_NO,
+                    &[],
+                    None,
+                )
+                .await?
+                .1
         };
         let events = parse_eos_events(&data);
         for ev in &events {
@@ -81,8 +78,15 @@ impl PtpIpBackend {
 
     async fn refresh_props(&mut self) -> Result<()> {
         // First GetEvent dumps the full property state; keep polling briefly.
-        for _ in 0..5 {
-            let _ = self.poll_events().await?;
+        for i in 0..5 {
+            match self.poll_events().await {
+                Ok(_) => {}
+                Err(e) if i == 0 => return Err(e),
+                Err(e) => {
+                    tracing::warn!(error = %e, attempt = i, "GetEvent poll failed");
+                    break;
+                }
+            }
             sleep(Duration::from_millis(50)).await;
         }
         Ok(())
@@ -128,7 +132,9 @@ impl PtpIpBackend {
     }
 
     fn extract_jpeg(data: &[u8]) -> Result<Vec<u8>> {
-        // Live view payload is segmented; image segment id = 0x1.
+        // Live view payload is segmented: [len:u32][type:u32][payload…]
+        // On 6D, JPEG may be type 1 (still), 9 (movie), or 11.
+        const JPEG_TYPES: &[u32] = &[0x1, 0x9, 0xB];
         let mut i = 0;
         while i + 8 <= data.len() {
             let seg_len = u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
@@ -136,23 +142,30 @@ impl PtpIpBackend {
             if seg_len < 8 || i + seg_len > data.len() {
                 break;
             }
-            if seg_id == 0x1 {
+            if JPEG_TYPES.contains(&seg_id) {
                 let jpeg = &data[i + 8..i + seg_len];
                 if jpeg.starts_with(&[0xFF, 0xD8]) {
                     return Ok(jpeg.to_vec());
                 }
+                // Some firmware put a tiny header before SOI inside the segment.
+                if let Some(start) = find_jpeg_start(jpeg) {
+                    if let Some(end) = find_jpeg_end(&jpeg[start..]) {
+                        return Ok(jpeg[start..start + end].to_vec());
+                    }
+                }
             }
             i += seg_len;
         }
-        // Fallback: raw JPEG in buffer
+        // Fallback: raw JPEG anywhere in the buffer
         if let Some(start) = find_jpeg_start(data) {
             if let Some(end) = find_jpeg_end(&data[start..]) {
                 return Ok(data[start..start + end].to_vec());
             }
         }
-        Err(Error::PtpIp(
-            "live view payload did not contain a JPEG frame".into(),
-        ))
+        Err(Error::PtpIp(format!(
+            "live view payload ({} bytes) did not contain a JPEG frame",
+            data.len()
+        )))
     }
 }
 
@@ -164,7 +177,20 @@ impl Camera for PtpIpBackend {
         }
         let session = PtpIpSession::connect(&self.host, &self.identity).await?;
         self.session = Some(session);
-        self.refresh_props().await?;
+        // Prop sync is useful but must not abort an otherwise good session.
+        if let Err(e) = self.refresh_props().await {
+            tracing::warn!(
+                error = %e,
+                "session open but initial GetEvent/prop sync failed — continuing"
+            );
+        } else {
+            tracing::info!(
+                iso = ?self.props.get(&EOS_DPC_ISO).map(|v| format_iso(*v)),
+                aperture = ?self.props.get(&EOS_DPC_APERTURE).map(|v| format_aperture(*v)),
+                shutter = ?self.props.get(&EOS_DPC_SHUTTER).map(|v| format_shutter(*v)),
+                "initial EOS properties loaded"
+            );
+        }
         Ok(())
     }
 
@@ -179,7 +205,10 @@ impl Camera for PtpIpBackend {
     }
 
     async fn get_props(&mut self) -> Result<CameraProps> {
-        self.refresh_props().await?;
+        if let Err(e) = self.refresh_props().await {
+            // Keep last-known values if a later poll fails.
+            tracing::warn!(error = %e, "refresh_props failed; returning cached values");
+        }
         Ok(CameraProps {
             iso: self.props.get(&EOS_DPC_ISO).map(|v| format_iso(*v)),
             aperture: self
@@ -256,16 +285,44 @@ impl Camera for PtpIpBackend {
     }
 
     async fn start_liveview(&mut self) -> Result<()> {
-        self.set_device_prop(EOS_DPC_LIVE_VIEW, LV_OUTPUT_BOTH)
+        // Output to host (PC). BOTH also works; HOST is typical for remote EVF.
+        self.set_device_prop(EOS_DPC_LIVE_VIEW, LV_OUTPUT_HOST)
             .await?;
+        let _ = self.poll_events().await;
         sleep(Duration::from_millis(200)).await;
+        // InitiateViewfinder is used on some USB paths; over Wi-Fi PTP/IP the 6D
+        // often returns 0x2005 OperationNotSupported — ignore and continue.
+        match self
+            .session()?
+            .no_data(EOS_OC_INITIATE_VIEWFINDER, &[])
+            .await
+        {
+            Ok(_) => tracing::info!("InitiateViewfinder OK"),
+            Err(Error::PtpResponse { code: 0x2005, .. }) => {
+                tracing::info!(
+                    "InitiateViewfinder not supported on this link — using EVF property only"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "InitiateViewfinder failed (continuing)"),
+        }
+        sleep(Duration::from_millis(300)).await;
+        let _ = self.poll_events().await;
         self.liveview = true;
+        tracing::info!("live view started");
         Ok(())
     }
 
     async fn stop_liveview(&mut self) -> Result<()> {
+        if let Ok(session) = self.session() {
+            match session.no_data(EOS_OC_TERMINATE_VIEWFINDER, &[]).await {
+                Ok(_) => {}
+                Err(Error::PtpResponse { code: 0x2005, .. }) => {}
+                Err(e) => tracing::debug!(error = %e, "TerminateViewfinder ignored"),
+            }
+        }
         let _ = self.set_device_prop(EOS_DPC_LIVE_VIEW, LV_OUTPUT_NONE).await;
         self.liveview = false;
+        tracing::info!("live view stopped");
         Ok(())
     }
 
@@ -273,9 +330,11 @@ impl Camera for PtpIpBackend {
         if !self.liveview {
             self.start_liveview().await?;
         }
-        let data = {
-            let session = self.session()?;
-            match session
+        // Same Canon quirk as GetEvent: Data Phase must be No Data (1).
+        // Never fall back to DATA_PHASE_GET — it aborts the TCP session on the 6D.
+        for attempt in 0..8 {
+            let data = self
+                .session()?
                 .transaction(
                     EOS_OC_GET_VIEWFINDER_DATA,
                     super::framing::DATA_PHASE_NO,
@@ -283,16 +342,34 @@ impl Camera for PtpIpBackend {
                     None,
                 )
                 .await
-            {
-                Ok((_, d)) if !d.is_empty() => d,
-                _ => {
-                    session
-                        .get_data(EOS_OC_GET_VIEWFINDER_DATA, &[0x0020_0000, 0, 0])
-                        .await?
+                .map(|(_, d)| d);
+
+            match data {
+                Ok(d) if !d.is_empty() => match Self::extract_jpeg(&d) {
+                    Ok(jpeg) => return Ok(jpeg),
+                    Err(e) => {
+                        tracing::debug!(
+                            attempt,
+                            bytes = d.len(),
+                            error = %e,
+                            "live view payload without JPEG yet"
+                        );
+                    }
+                },
+                Ok(_) => {
+                    tracing::trace!(attempt, "GetViewFinderData empty payload");
                 }
+                Err(Error::PtpResponse { code: 0x2019, .. })
+                | Err(Error::PtpResponse { code: 0xA102, .. }) => {
+                    // DeviceBusy / CanonNotReady — normal while EVF catches up.
+                    tracing::trace!(attempt, "live view frame not ready yet");
+                }
+                Err(e) => return Err(e),
             }
-        };
-        Self::extract_jpeg(&data)
+            sleep(Duration::from_millis(80)).await;
+        }
+        // Soft signal for the UI loop: do not treat as a red-banner failure.
+        Err(Error::PtpIp("live view: frame skipped (camera not ready)".into()))
     }
 
     fn backend_name(&self) -> &'static str {

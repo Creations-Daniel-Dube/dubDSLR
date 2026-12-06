@@ -196,13 +196,26 @@ impl DubDslrApp {
                     self.status = "Live view arrêté.".into();
                 }
                 UiMsg::LiveFrame(jpeg) => {
-                    if let Err(e) = self.panels.live_view.update_from_jpeg(ctx, "liveview", &jpeg)
-                    {
-                        self.error = Some(e);
+                    match self.panels.live_view.update_from_jpeg(ctx, "liveview", &jpeg) {
+                        Ok(()) => {
+                            // A good frame clears transient EVF "not ready" banners.
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.error = Some(e);
+                        }
                     }
                 }
                 UiMsg::LiveError(e) => {
-                    self.error = Some(e);
+                    // Soft live-view skips (Canon 0xA102 NotReady) stay out of the red bar.
+                    let soft = e.contains("not ready")
+                        || e.contains("frame skipped")
+                        || e.contains("CanonNotReady")
+                        || e.contains("0xa102")
+                        || e.contains("0xA102");
+                    if !soft {
+                        self.error = Some(e);
+                    }
                 }
                 UiMsg::IdentityLoaded(result) | UiMsg::IdentitySaved(result) => {
                     self.panels.identity_busy = false;

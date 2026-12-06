@@ -19,7 +19,7 @@ pub struct ConnectScreen {
 impl ConnectScreen {
     pub fn new(backend: BackendKind, client_name: String) -> Self {
         Self {
-            host: String::new(),
+            host: "192.168.15.203".into(),
             backend,
             client_name,
             cameras: Vec::new(),
