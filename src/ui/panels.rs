@@ -1,4 +1,4 @@
-use dubdslr::camera::{PendingObject, PropKind};
+use dubdslr::camera::PropKind;
 use egui::RichText;
 
 use super::liveview::JpegView;
@@ -37,13 +37,9 @@ pub struct ControlPanels {
     pub capture_view: JpegView,
     /// Last JPEG preview (for Enregistrer aperçu).
     pub last_preview: Option<(String, Vec<u8>)>,
-    /// Full files still on the camera transfer queue.
-    pub pending: Vec<PendingObject>,
     pub identity: Option<IdentityInfo>,
     pub identity_name_edit: String,
     pub identity_busy: bool,
-    pub download_bytes: Option<usize>,
-    pub download_busy: Option<u32>,
 }
 
 impl ControlPanels {
@@ -60,12 +56,9 @@ impl ControlPanels {
             live_view: JpegView::default(),
             capture_view: JpegView::default(),
             last_preview: None,
-            pending: Vec::new(),
             identity: None,
             identity_name_edit: String::new(),
             identity_busy: false,
-            download_bytes: None,
-            download_busy: None,
         }
     }
 
@@ -75,11 +68,8 @@ impl ControlPanels {
         self.live_view.clear();
         self.capture_view.clear();
         self.last_preview = None;
-        self.pending.clear();
         self.props_busy = false;
         self.shoot_busy = false;
-        self.download_bytes = None;
-        self.download_busy = None;
     }
 
     pub fn show_chrome(
@@ -247,28 +237,19 @@ impl ControlPanels {
 
     fn show_capture(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         ui.horizontal(|ui| {
-            let busy = self.shoot_busy || self.download_busy.is_some();
             if ui
                 .add_enabled(
-                    !busy,
+                    !self.shoot_busy,
                     egui::Button::new(RichText::new("Déclencher").strong()).fill(ACCENT),
                 )
                 .clicked()
             {
                 self.shoot_busy = true;
-                self.download_bytes = None;
                 bridge.capture();
             }
             if self.shoot_busy {
                 ui.spinner();
                 ui.label("Capture (aperçu)…");
-            } else if self.download_busy.is_some() {
-                ui.spinner();
-                if let Some(n) = self.download_bytes {
-                    ui.label(format!("Téléchargement… {} Ko", n / 1024));
-                } else {
-                    ui.label("Téléchargement fichier…");
-                }
             }
             if let Some((name, data)) = &self.last_preview {
                 ui.label(
@@ -281,7 +262,6 @@ impl ControlPanels {
                     std::thread::Builder::new()
                         .name("dubdslr-save".into())
                         .spawn(move || {
-                            // Dialogue avec photos/ comme dossier par défaut.
                             let _ = dubdslr::save_dialog(&suggested, &bytes);
                         })
                         .ok();
@@ -292,48 +272,11 @@ impl ControlPanels {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Le déclenchement n’envoie que l’aperçu JPEG. Les RAW restent en file — téléchargez-les quand vous voulez.",
+                "L'aperçu JPEG s'affiche ici. Les fichiers complets restent sur la carte SD - retirez-la pour les copier sur l'ordinateur.",
             )
             .color(MUTED)
             .small(),
         );
-
-        if !self.pending.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Fichiers en attente").strong());
-            let pending = self.pending.clone();
-            let download_busy = self.download_busy;
-            for obj in pending {
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "{}  ·  {}{}",
-                        obj.name,
-                        obj.kind.label(),
-                        obj.size_hint
-                            .map(|s| format!("  ·  ~{} Mo", s / (1024 * 1024)))
-                            .unwrap_or_default()
-                    ));
-                    let row_busy = download_busy == Some(obj.handle);
-                    if ui
-                        .add_enabled(
-                            download_busy.is_none() && !self.shoot_busy,
-                            egui::Button::new("Télécharger"),
-                        )
-                        .clicked()
-                    {
-                        self.download_busy = Some(obj.handle);
-                        self.download_bytes = None;
-                        bridge.download_pending(obj.handle);
-                    }
-                    if ui
-                        .add_enabled(!row_busy && download_busy.is_none(), egui::Button::new("Ignorer"))
-                        .clicked()
-                    {
-                        bridge.dismiss_pending(obj.handle);
-                    }
-                });
-            }
-        }
 
         ui.add_space(8.0);
         egui::Frame::group(ui.style())

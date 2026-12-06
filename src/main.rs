@@ -25,7 +25,7 @@ struct Cli {
     host: Option<String>,
 
     /// Protocol backend
-    #[arg(global = true, long, value_enum, default_value_t = BackendKind::Auto)]
+    #[arg(global = true, long, value_enum, default_value_t = BackendKind::Ptpip)]
     backend: BackendKind,
 
     /// Client display name used for PTP/IP pairing
@@ -63,7 +63,7 @@ enum Commands {
         prop: String,
         value: String,
     },
-    /// Trigger shutter and download the image
+    /// Trigger shutter and save the on-screen JPEG preview (full files stay on the SD card)
     Shoot {
         #[arg(long, short)]
         output: Option<PathBuf>,
@@ -192,26 +192,10 @@ async fn main() -> Result<()> {
             std::fs::write(&path, &shot.preview_jpeg)
                 .with_context(|| format!("write {}", path.display()))?;
             println!(
-                "saved preview {} ({} bytes)",
+                "saved preview {} ({} bytes) — full files remain on the SD card",
                 path.display(),
                 shot.preview_jpeg.len()
             );
-            for pending in shot.pending {
-                println!(
-                    "downloading pending {} ({})…",
-                    pending.name,
-                    pending.kind.label()
-                );
-                let file = guard.download_pending(pending.handle).await?;
-                let raw_path = path.with_file_name(&file.suggested_name);
-                std::fs::write(&raw_path, &file.data)
-                    .with_context(|| format!("write {}", raw_path.display()))?;
-                println!(
-                    "saved {} ({} bytes)",
-                    raw_path.display(),
-                    file.data.len()
-                );
-            }
             guard.disconnect().await?;
         }
         Commands::Liveview {

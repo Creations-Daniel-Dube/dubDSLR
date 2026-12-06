@@ -11,9 +11,7 @@ use super::session::PtpIpSession;
 use super::values::{
     format_aperture, format_iso, format_shutter, parse_aperture, parse_iso, parse_shutter,
 };
-use crate::camera::props::{
-    CameraProps, CaptureResult, DownloadedObject, ObjectKind, PendingObject, PropKind,
-};
+use crate::camera::props::{CameraProps, CaptureResult, ObjectKind, PropKind};
 use crate::camera::Camera;
 use crate::error::{Error, Result};
 use crate::identity::Identity;
@@ -24,9 +22,6 @@ pub struct PtpIpBackend {
     session: Option<PtpIpSession>,
     props: HashMap<u32, u32>,
     liveview: bool,
-    /// RequestTransfer handles not yet downloaded / dismissed.
-    open_transfers: Vec<PendingObject>,
-    download_progress: Option<std::sync::mpsc::Sender<usize>>,
 }
 
 impl PtpIpBackend {
@@ -37,8 +32,6 @@ impl PtpIpBackend {
             session: None,
             props: HashMap::new(),
             liveview: false,
-            open_transfers: Vec::new(),
-            download_progress: None,
         }
     }
 
@@ -126,7 +119,6 @@ impl PtpIpBackend {
     fn drop_session(&mut self) {
         self.session = None;
         self.liveview = false;
-        self.open_transfers.clear();
     }
 
     fn is_fatal_transport(err: &Error) -> bool {
@@ -228,39 +220,11 @@ impl PtpIpBackend {
         }
     }
 
-    async fn dismiss_open_transfers(&mut self) -> Result<()> {
-        let pending: Vec<u32> = self.open_transfers.iter().map(|p| p.handle).collect();
-        self.open_transfers.clear();
-        for handle in pending {
-            if self.session.is_none() {
-                break;
-            }
-            let _ = self.transfer_complete_soft(handle).await?;
-        }
-        Ok(())
-    }
-
     fn object_label(handle: u32, format: Option<u16>) -> String {
         format!(
             "IMG_{handle:08X}.{}",
             ObjectKind::extension_for_format(format)
         )
-    }
-
-    /// PTP format codes are unreliable on some bodies (EOS R CR3 → 0xB103).
-    /// Prefer file-magic when the first bytes are available.
-    async fn object_label_sniffed(&mut self, handle: u32, format: Option<u16>) -> String {
-        let ext = match format {
-            Some(0x3801) | Some(0x3804) => "JPG",
-            Some(0xB108) | Some(0xB10A) => "CR3",
-            // 0xB103 and unknown: sniff — EOS R often mislabels CR3 as CR2.
-            _ => match self.get_partial(handle, 0, 64).await {
-                Ok(head) => crate::preview::sniff_extension(&head)
-                    .unwrap_or_else(|| ObjectKind::extension_for_format(format)),
-                Err(_) => ObjectKind::extension_for_format(format),
-            },
-        };
-        format!("IMG_{handle:08X}.{ext}")
     }
 
     async fn get_thumb_jpeg(&mut self, handle: u32) -> Result<Option<Vec<u8>>> {
@@ -392,7 +356,7 @@ impl PtpIpBackend {
                 .await;
             // Probe readiness with a harmless capture-dest read via set of current/host.
             match self
-                .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 1)
+                .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 1)
                 .await
             {
                 Ok(()) => {
@@ -436,16 +400,13 @@ impl PtpIpBackend {
                     let n = chunk.len() as u32;
                     data.extend_from_slice(&chunk);
                     offset = offset.saturating_add(n);
-                    tracing::info!(
+                    tracing::debug!(
                         handle,
                         offset,
                         chunk = n,
                         total = data.len(),
-                        "download progress"
+                        "partial object"
                     );
-                    if let Some(tx) = &self.download_progress {
-                        let _ = tx.send(data.len());
-                    }
                     if preview.is_none() && data.len() >= 512 * 1024 {
                         preview = crate::preview::jpeg_vignette(&data);
                         if preview.is_some() {
@@ -556,22 +517,16 @@ impl PtpIpBackend {
     }
 
     async fn capture_inner(&mut self) -> Result<CaptureResult> {
-        // Free previous undeclared transfers so the body accepts a new shot.
-        let _ = self.dismiss_open_transfers().await;
-
         let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
 
-        // 6D + EVF: BOTH almost always returns DeviceBusy and burns ~5s of retries.
-        // HOST is fast and still delivers RequestTransfer for the preview/RAW queue.
-        if self.liveview {
-            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 3)
-                .await?;
-        } else if let Err(e) = self
-            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 2)
+        // BOTH: write to SD card AND expose a transfer handle so we can peek a vignette.
+        // Full files are never pulled — users copy from the card themselves.
+        if let Err(e) = self
+            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 3)
             .await
         {
-            tracing::warn!(error = %e, "capture dest BOTH failed; trying HOST");
-            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 3)
+            tracing::warn!(error = %e, "capture dest BOTH failed; trying CARD");
+            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_CARD, 3)
                 .await?;
         }
         let _ = self.poll_events().await;
@@ -625,13 +580,12 @@ impl PtpIpBackend {
         let mut session_alive = true;
         let mut preview_jpeg: Option<Vec<u8>> = None;
         let mut suggested_name = String::from("capture.JPG");
-        let mut pending: Vec<PendingObject> = Vec::new();
 
-        // 1) Pull JPEG fully (small) for instant UI preview.
+        // Companion JPEG (if RAW+JPEG): small full pull for on-screen preview only.
         if let Some(&(handle, format)) = objects.iter().find(|(_, f)| {
             ObjectKind::from_ptp_format(*f) == ObjectKind::Jpeg
         }) {
-            tracing::info!(handle, "downloading JPEG preview only");
+            tracing::info!(handle, "fetching companion JPEG for preview");
             match self.download_object(handle).await {
                 Ok((data, embedded)) => {
                     preview_jpeg = if data.starts_with(&[0xFF, 0xD8]) {
@@ -642,26 +596,21 @@ impl PtpIpBackend {
                     suggested_name = Self::object_label(handle, format);
                 }
                 Err(e) if Self::is_fatal_transport(&e) => return Err(e),
-                Err(e) => tracing::warn!(error = %e, "JPEG download failed"),
-            }
-            if !self.transfer_complete_soft(handle).await? {
-                session_alive = false;
+                Err(e) => tracing::warn!(error = %e, "JPEG preview fetch failed"),
             }
         }
 
-        // 2) Queue RAW (and other) for later — do NOT full-download now.
+        // RAW-only: peek embedded PRVW / thumb — never pull the full file.
         for &(handle, format) in &objects {
-            let kind = ObjectKind::from_ptp_format(format);
-            if kind == ObjectKind::Jpeg {
+            if ObjectKind::from_ptp_format(format) == ObjectKind::Jpeg {
                 continue;
             }
             if preview_jpeg.is_none() && session_alive {
-                tracing::info!(handle, "peeking RAW for embedded JPEG vignette");
+                tracing::info!(handle, "peeking RAW for on-screen vignette");
                 match self.peek_preview(handle, format).await {
                     Ok(Some(jpeg)) => {
                         preview_jpeg = Some(jpeg);
-                        suggested_name =
-                            format!("IMG_{handle:08X}_preview.JPG");
+                        suggested_name = format!("IMG_{handle:08X}_preview.JPG");
                     }
                     Ok(None) => {}
                     Err(e) if Self::is_fatal_transport(&e) => {
@@ -671,45 +620,28 @@ impl PtpIpBackend {
                     Err(e) => tracing::warn!(error = %e, "RAW peek failed"),
                 }
             }
-            let name = if session_alive {
-                self.object_label_sniffed(handle, format).await
-            } else {
-                Self::object_label(handle, format)
-            };
-            let kind = match name.rsplit_once('.') {
-                Some((_, "CR3")) | Some((_, "CR2")) => ObjectKind::Raw,
-                Some((_, "JPG")) => ObjectKind::Jpeg,
-                _ => kind,
-            };
-            let obj = PendingObject {
-                handle,
-                format,
-                kind,
-                name,
-                size_hint: None,
-            };
-            tracing::info!(
-                handle,
-                kind = obj.kind.label(),
-                name = %obj.name,
-                "queued for on-demand download"
-            );
-            pending.push(obj.clone());
-            self.open_transfers.push(obj);
+        }
+
+        // Release every transfer handle — files stay on the SD card.
+        for &(handle, _) in &objects {
+            if !session_alive {
+                break;
+            }
+            if !self.transfer_complete_soft(handle).await? {
+                session_alive = false;
+            }
         }
 
         let preview_jpeg = preview_jpeg.ok_or_else(|| {
             Error::PtpIp(
-                "capture OK but no JPEG preview (mettez la caméra en RAW+JPEG ou JPEG)"
+                "capture OK but no JPEG preview (essayez RAW+JPEG, ou vérifiez la carte SD)"
                     .into(),
             )
         })?;
 
         if session_alive {
             match self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
-                Ok(_) => {
-                    // Keep EVF flag so a following StartLive just resumes polling.
-                }
+                Ok(_) => {}
                 Err(e) if Self::is_fatal_transport(&e) => {
                     self.drop_session();
                     session_alive = false;
@@ -721,7 +653,6 @@ impl PtpIpBackend {
         Ok(CaptureResult {
             preview_jpeg,
             suggested_name,
-            pending,
             session_alive,
         })
     }
@@ -832,73 +763,6 @@ impl Camera for PtpIpBackend {
             }
         }
         capture_result
-    }
-
-    async fn download_pending(&mut self, handle: u32) -> Result<DownloadedObject> {
-        let meta = self
-            .open_transfers
-            .iter()
-            .find(|p| p.handle == handle)
-            .cloned()
-            .ok_or_else(|| Error::PtpIp(format!("no pending transfer for handle {handle}")))?;
-
-        tracing::info!(
-            handle,
-            name = %meta.name,
-            kind = meta.kind.label(),
-            "on-demand download starting"
-        );
-        let (data, _) = self.download_object(handle).await?;
-        self.open_transfers.retain(|p| p.handle != handle);
-
-        // PTP ObjectFormat is often wrong / missing over Wi-Fi (EOS R CR3 reported as CR2).
-        // Sniff magic so the Save dialog offers IMG_….CR3.
-        let suggested_name = crate::preview::correct_filename(&meta.name, &data);
-        if suggested_name != meta.name {
-            tracing::info!(
-                from = %meta.name,
-                to = %suggested_name,
-                "corrected extension from file magic"
-            );
-        }
-
-        // Skip TransferComplete after a full Wi-Fi RAW pull — on the 6D it frequently
-        // tears down TCP right after the last byte. The object is already fully fetched.
-        let mut session_alive = true;
-        if self.session.is_some() {
-            match self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await {
-                Ok(_) => {
-                    tracing::info!(handle, "download done — session still alive");
-                }
-                Err(e) if Self::is_fatal_transport(&e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "session died at end of download — data is complete, will reconnect"
-                    );
-                    self.drop_session();
-                    session_alive = false;
-                }
-                Err(e) => tracing::debug!(error = %e, "post-download keepalive soft fail"),
-            }
-        } else {
-            session_alive = false;
-        }
-
-        Ok(DownloadedObject {
-            data,
-            suggested_name,
-            session_alive,
-        })
-    }
-
-    async fn dismiss_pending(&mut self, handle: u32) -> Result<()> {
-        if !self.open_transfers.iter().any(|p| p.handle == handle) {
-            return Ok(());
-        }
-        let _ = self.transfer_complete_soft(handle).await?;
-        self.open_transfers.retain(|p| p.handle != handle);
-        tracing::info!(handle, "pending transfer dismissed");
-        Ok(())
     }
 
     async fn start_liveview(&mut self) -> Result<()> {
@@ -1036,10 +900,6 @@ impl Camera for PtpIpBackend {
                 Ok(())
             }
         }
-    }
-
-    fn set_download_progress(&mut self, sink: Option<std::sync::mpsc::Sender<usize>>) {
-        self.download_progress = sink;
     }
 
     fn backend_name(&self) -> &'static str {

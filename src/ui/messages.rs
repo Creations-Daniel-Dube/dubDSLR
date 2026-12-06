@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use dubdslr::camera::{CameraProps, PendingObject, PropKind};
-use dubdslr::discovery::DiscoveredCamera;
+use dubdslr::camera::{CameraProps, PropKind};
 use dubdslr::manager::BackendKind;
 
 use super::session::IdentityInfo;
@@ -19,9 +18,6 @@ pub struct RgbaFrame {
 
 /// Commands from the UI thread to the communications worker.
 pub enum CommCmd {
-    Discover {
-        seconds: u64,
-    },
     Connect {
         host: String,
         backend: BackendKind,
@@ -34,14 +30,6 @@ pub enum CommCmd {
         value: String,
     },
     Capture,
-    /// Full download of a previously queued object (RAW, etc.).
-    DownloadPending {
-        handle: u32,
-    },
-    /// Skip / TransferComplete without downloading.
-    DismissPending {
-        handle: u32,
-    },
     StartLive {
         interval_ms: u64,
     },
@@ -67,18 +55,11 @@ pub enum ProcessJob {
     CapturePreview {
         preview_jpeg: Vec<u8>,
         suggested_name: String,
-        pending: Vec<PendingObject>,
-    },
-    /// Decode optional vignette after a full on-demand download (save is UI-side).
-    DownloadedFile {
-        data: Vec<u8>,
-        suggested_name: String,
     },
 }
 
 /// Events delivered to the egui UI thread.
 pub enum UiMsg {
-    DiscoverDone(Result<Vec<DiscoveredCamera>, String>),
     Connected {
         backend: String,
         target: String,
@@ -88,31 +69,16 @@ pub enum UiMsg {
     DisconnectFailed(String),
     Props(Result<CameraProps, String>),
     PropSet(Result<(), String>),
-    /// Quick capture: JPEG preview ready; RAW may still be pending.
+    /// Shoot done: on-screen JPEG preview only (full files stay on the SD card).
     Captured {
         name: String,
         preview_jpeg: Vec<u8>,
         preview: Option<RgbaFrame>,
-        pending: Vec<PendingObject>,
         error: Option<String>,
     },
     CaptureFailed(String),
-    /// Full file pulled on demand.
-    Downloaded {
-        name: String,
-        data: Vec<u8>,
-        preview: Option<RgbaFrame>,
-        error: Option<String>,
-    },
-    DownloadFailed(String),
-    PendingDismissed(u32),
-    /// Session was rebuilt — old RAW handles are invalid.
-    PendingCleared,
     /// TCP/PTP session died — UI must return to the connect screen.
     SessionLost(String),
-    DownloadProgress {
-        received: usize,
-    },
     LiveStarted(Result<(), String>),
     LiveStopped(Result<(), String>),
     LivePaused,

@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::time::sleep;
 
-use crate::camera::props::{CameraProps, CaptureResult, DownloadedObject, PropKind};
+use crate::camera::props::{CameraProps, CaptureResult, PropKind};
 use crate::camera::Camera;
 use crate::error::{Error, Result};
 
@@ -143,63 +143,6 @@ impl CcapiBackend {
             })
     }
 
-    async fn download_latest_still(&self) -> Result<CaptureResult> {
-        // Poll contents for newest JPEG under DCIM-like trees.
-        let roots = [
-            "/ver100/contents",
-            "/ver100/contents/sd",
-            "/ver100/contents/card1",
-            "/ver100/contents/cf",
-        ];
-        let mut last_url: Option<String> = None;
-        for root in roots {
-            if let Ok(v) = self.get_json(root).await {
-                if let Some(url) = find_newest_jpeg_url(&v, &self.base) {
-                    last_url = Some(url);
-                    break;
-                }
-            }
-        }
-        // Event polling may expose addedurl
-        if last_url.is_none() {
-            if let Ok(v) = self
-                .get_json("/ver100/event/polling?continue=off")
-                .await
-            {
-                if let Some(arr) = v.get("addedcontents").and_then(|a| a.as_array()) {
-                    if let Some(u) = arr.iter().rev().find_map(|x| x.as_str()) {
-                        last_url = Some(absolutize(&self.base, u));
-                    }
-                }
-            }
-        }
-
-        let url = last_url.ok_or_else(|| {
-            Error::Ccapi(
-                "capture succeeded but no downloadable still was found on the card".into(),
-            )
-        })?;
-        let resp = self.client.get(&url).send().await?;
-        if !resp.status().is_success() {
-            return Err(Error::Ccapi(format!(
-                "download {url} failed: {}",
-                resp.status()
-            )));
-        }
-        let data = resp.bytes().await?.to_vec();
-        let suggested_name = url
-            .rsplit('/')
-            .next()
-            .unwrap_or("capture.jpg")
-            .to_string();
-        let preview_jpeg = crate::preview::jpeg_vignette(&data).unwrap_or(data);
-        Ok(CaptureResult {
-            preview_jpeg,
-            suggested_name,
-            pending: Vec::new(),
-            session_alive: true,
-        })
-    }
 }
 
 #[async_trait]
@@ -296,21 +239,28 @@ impl Camera for CcapiBackend {
         let body = serde_json::json!({ "af": true });
         self.post_json("/ver100/shooting/control/shutterbutton", &body)
             .await?;
-        // Allow write to card / event to surface
-        sleep(Duration::from_millis(800)).await;
-        self.download_latest_still().await
-    }
-
-    async fn download_pending(&mut self, handle: u32) -> Result<DownloadedObject> {
-        let _ = handle;
-        Err(Error::Ccapi(
-            "téléchargement différé non supporté via CCAPI dans cette version".into(),
-        ))
-    }
-
-    async fn dismiss_pending(&mut self, handle: u32) -> Result<()> {
-        let _ = handle;
-        Ok(())
+        // File stays on the SD card — grab a live-view frame as on-screen preview only.
+        sleep(Duration::from_millis(500)).await;
+        let was_live = self.liveview;
+        if !was_live {
+            let _ = self.start_liveview().await;
+        }
+        let preview_jpeg = match self.next_frame().await {
+            Ok(frame) if frame.len() >= 1024 => frame,
+            _ => {
+                return Err(Error::Ccapi(
+                    "capture OK (sur la carte SD) mais aucun aperçu live view".into(),
+                ));
+            }
+        };
+        if !was_live {
+            let _ = self.stop_liveview().await;
+        }
+        Ok(CaptureResult {
+            preview_jpeg,
+            suggested_name: "capture_preview.JPG".into(),
+            session_alive: true,
+        })
     }
 
     async fn start_liveview(&mut self) -> Result<()> {
@@ -411,60 +361,6 @@ fn parse_host_port(host: &str) -> (String, u16) {
         }
     }
     (host.to_string(), DEFAULT_PORT)
-}
-
-fn absolutize(base: &str, url: &str) -> String {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        url.to_string()
-    } else if url.starts_with('/') {
-        // base is http://ip:port/ccapi — contents URLs are often absolute on host
-        if let Some(idx) = base.find("/ccapi") {
-            format!("{}{url}", &base[..idx])
-        } else {
-            format!("{base}{url}")
-        }
-    } else {
-        format!("{base}/{url}")
-    }
-}
-
-fn find_newest_jpeg_url(v: &Value, base: &str) -> Option<String> {
-    let mut found: Vec<String> = Vec::new();
-    walk_urls(v, &mut found);
-    found
-        .into_iter()
-        .filter(|u| {
-            let l = u.to_ascii_lowercase();
-            l.ends_with(".jpg") || l.ends_with(".jpeg")
-        })
-        .next_back()
-        .map(|u| absolutize(base, &u))
-}
-
-fn walk_urls(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::String(s) => {
-            if s.contains('/') {
-                out.push(s.clone());
-            }
-        }
-        Value::Array(arr) => {
-            for x in arr {
-                walk_urls(x, out);
-            }
-        }
-        Value::Object(map) => {
-            for (k, x) in map {
-                if k == "path" || k == "url" || k == "content" || k.ends_with("url") {
-                    if let Some(s) = x.as_str() {
-                        out.push(s.to_string());
-                    }
-                }
-                walk_urls(x, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn extract_jpeg_from_bytes(data: &[u8]) -> Option<Vec<u8>> {

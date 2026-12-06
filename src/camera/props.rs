@@ -103,30 +103,11 @@ impl ObjectKind {
     }
 }
 
-/// Object still on the transfer queue — download on demand (avoids multi‑MB RAW on Wi‑Fi).
-#[derive(Debug, Clone)]
-pub struct PendingObject {
-    pub handle: u32,
-    pub format: Option<u16>,
-    pub kind: ObjectKind,
-    pub name: String,
-    pub size_hint: Option<u32>,
-}
-
 #[derive(Debug, Clone)]
 pub struct CaptureResult {
-    /// Fast preview for the UI (JPEG bytes).
+    /// Fast on-screen JPEG vignette only (full files stay on the SD card).
     pub preview_jpeg: Vec<u8>,
     pub suggested_name: String,
-    /// Full files (typically RAW) left for later download in this session.
-    pub pending: Vec<PendingObject>,
-    /// False when the camera closed TCP after the transfer (common on 6D Wi-Fi + CR2).
-    pub session_alive: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct DownloadedObject {
-    pub data: Vec<u8>,
-    pub suggested_name: String,
+    /// False when the camera closed TCP after the shot (common on 6D Wi-Fi).
     pub session_alive: bool,
 }

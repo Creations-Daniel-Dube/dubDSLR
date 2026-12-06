@@ -100,38 +100,14 @@ fn handle_job(job: ProcessJob, ui_tx: &Sender<UiMsg>) {
         ProcessJob::CapturePreview {
             preview_jpeg,
             suggested_name,
-            pending,
         } => {
             let (preview, error) = match decode_rgba(&preview_jpeg) {
                 Ok(frame) => (Some(frame), None),
-                Err(e) => (
-                    None,
-                    Some(format!("Aperçu illisible ({e}).")),
-                ),
+                Err(e) => (None, Some(format!("Aperçu illisible ({e})."))),
             };
             let _ = ui_tx.send(UiMsg::Captured {
                 name: suggested_name,
                 preview_jpeg,
-                preview,
-                pending,
-                error,
-            });
-        }
-        ProcessJob::DownloadedFile {
-            data,
-            suggested_name,
-        } => {
-            let jpeg = dubdslr::jpeg_vignette(&data);
-            let (preview, error) = match jpeg {
-                Some(j) => match decode_rgba(&j) {
-                    Ok(frame) => (Some(frame), None),
-                    Err(e) => (None, Some(format!("Vignette illisible ({e})."))),
-                },
-                None => (None, None),
-            };
-            let _ = ui_tx.send(UiMsg::Downloaded {
-                name: suggested_name,
-                data,
                 preview,
                 error,
             });

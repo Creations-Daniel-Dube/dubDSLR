@@ -1,4 +1,4 @@
-//! Backend selection: prefer CCAPI when available, else PTP/IP.
+//! Backend selection: try PTP/IP first, then CCAPI (Auto).
 
 use std::sync::Arc;
 
@@ -34,16 +34,26 @@ pub async fn open_camera(
             Ok(Arc::new(Mutex::new(Box::new(cam))))
         }
         BackendKind::Auto => {
-            if CcapiBackend::probe(host).await {
-                tracing::info!("auto-selected CCAPI");
-                let mut cam = CcapiBackend::new(host);
-                cam.connect().await?;
-                Ok(Arc::new(Mutex::new(Box::new(cam))))
-            } else {
-                tracing::info!("CCAPI not found — using PTP/IP");
-                let mut cam = PtpIpBackend::new(host, identity);
-                cam.connect().await?;
-                Ok(Arc::new(Mutex::new(Box::new(cam))))
+            // PTP/IP first (6D, 7D, R, …), then CCAPI if available.
+            let mut ptp = PtpIpBackend::new(host, identity);
+            match ptp.connect().await {
+                Ok(()) => {
+                    tracing::info!("auto-selected PTP/IP");
+                    Ok(Arc::new(Mutex::new(Box::new(ptp))))
+                }
+                Err(ptpip_err) => {
+                    tracing::info!(
+                        error = %ptpip_err,
+                        "PTP/IP failed - trying CCAPI"
+                    );
+                    if CcapiBackend::probe(host).await {
+                        let mut cam = CcapiBackend::new(host);
+                        cam.connect().await?;
+                        Ok(Arc::new(Mutex::new(Box::new(cam))))
+                    } else {
+                        Err(ptpip_err)
+                    }
+                }
             }
         }
     }

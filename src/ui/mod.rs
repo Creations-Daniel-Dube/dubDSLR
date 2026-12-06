@@ -60,8 +60,6 @@ impl DubDslrApp {
         );
 
         let bridge = JobBridge { comm: comm_tx };
-        // Fire-and-forget discovery — never blocks first paint.
-        bridge.discover(3);
 
         cc.egui_ctx.request_repaint();
 
@@ -70,13 +68,9 @@ impl DubDslrApp {
             rx: ui_rx,
             process,
             screen: Screen::Connect,
-            connect: {
-                let mut c = ConnectScreen::new(backend, client_name);
-                c.discovering = true;
-                c
-            },
+            connect: ConnectScreen::new(backend, client_name),
             panels: ControlPanels::new(),
-            status: "Démarrage multi-thread… recherche SSDP".into(),
+            status: "Prêt — saisissez l’IP et connectez.".into(),
             error: None,
             disconnecting: false,
             _comm_thread: comm_thread,
@@ -100,27 +94,6 @@ impl DubDslrApp {
         while let Ok(msg) = self.rx.try_recv() {
             got = true;
             match msg {
-                UiMsg::DiscoverDone(result) => {
-                    self.connect.discovering = false;
-                    match result {
-                        Ok(cams) => {
-                            let n = cams.len();
-                            self.connect.cameras = cams;
-                            self.status = if n == 0 {
-                                "Aucune caméra trouvée via SSDP.".into()
-                            } else {
-                                format!("{n} caméra(s) trouvée(s).")
-                            };
-                            if n > 0 {
-                                self.error = None;
-                            }
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.status = "Échec de la découverte.".into();
-                        }
-                    }
-                }
                 UiMsg::Connected { backend, target } => {
                     self.connect.connecting = false;
                     self.error = None;
@@ -169,15 +142,11 @@ impl DubDslrApp {
                     name,
                     preview_jpeg,
                     preview,
-                    pending,
                     error,
                 } => {
                     self.panels.shoot_busy = false;
-                    self.panels.download_bytes = None;
                     self.panels.live_running = false;
                     let kb = preview_jpeg.len() / 1024;
-                    let n_pending = pending.len();
-                    self.panels.pending = pending;
                     if let Some(frame) = preview {
                         if let Err(e) =
                             self.panels
@@ -192,82 +161,25 @@ impl DubDslrApp {
                         self.panels.capture_view.clear();
                         self.error = error;
                     }
-                    self.status = if n_pending > 0 {
-                        format!(
-                            "Aperçu OK — {name} ({kb} Ko) · {n_pending} fichier(s) en attente"
-                        )
-                    } else {
-                        format!("Aperçu OK — {name} ({kb} Ko)")
-                    };
+                    self.status = format!(
+                        "Aperçu OK - {name} ({kb} Ko) - fichiers complets sur la carte SD"
+                    );
                     self.panels.last_preview = Some((name, preview_jpeg));
                 }
                 UiMsg::CaptureFailed(e) => {
                     self.panels.shoot_busy = false;
-                    self.panels.download_bytes = None;
                     self.error = Some(e);
                     self.status = "Capture échouée.".into();
-                }
-                UiMsg::Downloaded {
-                    name,
-                    data,
-                    preview,
-                    error,
-                } => {
-                    self.panels.download_busy = None;
-                    self.panels.download_bytes = None;
-                    self.panels.pending.retain(|p| p.name != name);
-                    let kb = data.len() / 1024;
-                    if let Some(frame) = preview {
-                        let _ = self
-                            .panels
-                            .capture_view
-                            .update_from_rgba(ctx, "capture", &frame);
-                    }
-                    self.error = error;
-                    self.status = format!(
-                        "Téléchargé — {name} ({kb} Ko) — choisissez où enregistrer…"
-                    );
-                    let suggested = name.clone();
-                    std::thread::Builder::new()
-                        .name("dubdslr-save-full".into())
-                        .spawn(move || {
-                            // Dialogue : dossier photos/ par défaut, renommage possible.
-                            if let Some(path) = dubdslr::save_dialog(&suggested, &data) {
-                                tracing::info!(path = %path.display(), "saved download");
-                            }
-                        })
-                        .ok();
-                }
-                UiMsg::DownloadFailed(e) => {
-                    self.panels.download_busy = None;
-                    self.panels.download_bytes = None;
-                    self.error = Some(e);
-                    self.status = "Téléchargement échoué.".into();
-                }
-                UiMsg::PendingDismissed(handle) => {
-                    self.panels.pending.retain(|p| p.handle != handle);
-                    if self.panels.download_busy == Some(handle) {
-                        self.panels.download_busy = None;
-                    }
-                }
-                UiMsg::PendingCleared => {
-                    self.panels.pending.clear();
                 }
                 UiMsg::SessionLost(e) => {
                     self.disconnecting = false;
                     self.connect.connecting = false;
                     self.panels.shoot_busy = false;
-                    self.panels.download_busy = None;
-                    self.panels.download_bytes = None;
                     self.panels.on_disconnect(&self.bridge);
                     self.screen = Screen::Connect;
                     self.error = Some(e);
                     self.status =
-                        "Session caméra perdue — reconnectez (Wi-Fi / Remote).".into();
-                }
-                UiMsg::DownloadProgress { received } => {
-                    self.panels.download_bytes = Some(received);
-                    self.status = format!("Téléchargement… {} Ko", received / 1024);
+                        "Session caméra perdue - reconnectez (Wi-Fi / Remote).".into();
                 }
                 UiMsg::LiveStarted(result) => match result {
                     Ok(()) => {
@@ -366,13 +278,11 @@ impl eframe::App for DubDslrApp {
             }
         });
 
-        if self.connect.discovering
-            || self.connect.connecting
+        if self.connect.connecting
             || self.disconnecting
             || self.panels.live_running
             || self.panels.props_busy
             || self.panels.shoot_busy
-            || self.panels.download_busy.is_some()
         {
             ctx.request_repaint();
         } else {

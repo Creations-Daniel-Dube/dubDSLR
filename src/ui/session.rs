@@ -19,10 +19,6 @@ pub struct JobBridge {
 }
 
 impl JobBridge {
-    pub fn discover(&self, seconds: u64) {
-        let _ = self.comm.send(CommCmd::Discover { seconds });
-    }
-
     pub fn connect(&self, host: String, backend: BackendKind, name: String) {
         let _ = self.comm.send(CommCmd::Connect {
             host,
@@ -45,14 +41,6 @@ impl JobBridge {
 
     pub fn capture(&self) {
         let _ = self.comm.send(CommCmd::Capture);
-    }
-
-    pub fn download_pending(&self, handle: u32) {
-        let _ = self.comm.send(CommCmd::DownloadPending { handle });
-    }
-
-    pub fn dismiss_pending(&self, handle: u32) {
-        let _ = self.comm.send(CommCmd::DismissPending { handle });
     }
 
     pub fn start_liveview(&self, interval_ms: u64) {
