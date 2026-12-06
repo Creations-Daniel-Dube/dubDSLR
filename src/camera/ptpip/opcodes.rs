@@ -5,7 +5,8 @@ pub const PTP_OC_CLOSE_SESSION: u16 = 0x1003;
 pub const PTP_OC_GET_OBJECT: u16 = 0x1009;
 pub const PTP_OC_GET_OBJECT_INFO: u16 = 0x1008;
 
-pub const EOS_OC_GET_OBJECT: u16 = 0x9107;
+pub const EOS_OC_GET_OBJECT: u16 = 0x9104;
+pub const EOS_OC_GET_PARTIAL_OBJECT: u16 = 0x9107;
 pub const EOS_OC_CAPTURE: u16 = 0x910F;
 pub const EOS_OC_SET_DEVICE_PROP_VALUE: u16 = 0x9110;
 pub const EOS_OC_SET_REMOTE_MODE: u16 = 0x9114;
@@ -27,8 +28,14 @@ pub const EOS_DPC_LIVE_VIEW: u32 = 0xD1B0;
 pub const PTP_RC_OK: u16 = 0x2001;
 
 pub const EOS_EVENT_OBJECT_ADDED: u32 = 0xC181;
+/// PC/host transfer request (NOT 0xC18E — that is ShutdownTimerUpdated).
+pub const EOS_EVENT_REQUEST_TRANSFER: u32 = 0xC186;
+pub const EOS_EVENT_REQUEST_TRANSFER_DT: u32 = 0xC190;
+pub const EOS_EVENT_REQUEST_TRANSFER_64: u32 = 0xC1A9;
+pub const EOS_EVENT_OBJECT_ADDED_64: u32 = 0xC1A7;
 pub const EOS_EVENT_PROP_CHANGED: u32 = 0xC189;
 pub const EOS_EVENT_PROP_ALLOWED: u32 = 0xC18A;
+pub const EOS_OC_KEEP_DEVICE_ON: u16 = 0x911D;
 
 pub const LV_OUTPUT_NONE: u32 = 0;
 pub const LV_OUTPUT_CAMERA: u32 = 1;

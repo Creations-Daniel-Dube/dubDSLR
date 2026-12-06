@@ -179,6 +179,7 @@ impl JobBridge {
         ctx: &egui::Context,
         camera: Arc<Mutex<Box<dyn Camera>>>,
         running: Arc<AtomicBool>,
+        keep_evf: Arc<AtomicBool>,
         interval_ms: u64,
     ) {
         let tx = self.tx.clone();
@@ -234,11 +235,19 @@ impl JobBridge {
                 tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(50))).await;
             }
 
-            let stop = {
-                let mut guard = camera.lock().await;
-                guard.stop_liveview().await.map_err(|e| e.to_string())
-            };
-            let _ = tx.send(UiMsg::LiveStopped(stop));
+            let keep = keep_evf.swap(false, Ordering::SeqCst);
+            if keep {
+                tracing::info!("live view poller paused — EVF left on for capture");
+                let _ = tx.send(UiMsg::Status(
+                    "Live view en pause (EVF actif pour la capture)…".into(),
+                ));
+            } else {
+                let stop = {
+                    let mut guard = camera.lock().await;
+                    guard.stop_liveview().await.map_err(|e| e.to_string())
+                };
+                let _ = tx.send(UiMsg::LiveStopped(stop));
+            }
             ctx.request_repaint();
         });
     }

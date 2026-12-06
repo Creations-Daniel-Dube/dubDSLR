@@ -159,16 +159,47 @@ impl DubDslrApp {
                     self.panels.shoot_busy = false;
                     match result {
                         Ok(shot) => {
-                            if let Err(e) =
-                                self.panels
-                                    .capture_view
-                                    .update_from_jpeg(ctx, "capture", &shot.data)
-                            {
-                                self.error = Some(e);
-                            }
-                            self.status =
-                                format!("Capture OK — {}", shot.suggested_name);
                             self.error = None;
+                            let kb = shot.data.len() / 1024;
+                            let rawish = !shot.data.starts_with(&[0xFF, 0xD8]);
+                            match dubdslr::jpeg_vignette(&shot.data) {
+                                Some(jpeg) => {
+                                    match self.panels.capture_view.update_from_jpeg(
+                                        ctx,
+                                        "capture",
+                                        &jpeg,
+                                    ) {
+                                        Ok(()) => {
+                                            self.status = if rawish {
+                                                format!(
+                                                    "Capture OK — {} ({kb} Ko RAW, vignette JPEG {} Ko)",
+                                                    shot.suggested_name,
+                                                    jpeg.len() / 1024
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Capture OK — {} ({kb} Ko)",
+                                                    shot.suggested_name
+                                                )
+                                            };
+                                        }
+                                        Err(e) => {
+                                            self.error = Some(e);
+                                            self.status = format!(
+                                                "Fichier reçu — {} ({kb} Ko), vignette illisible",
+                                                shot.suggested_name
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
+                                    self.panels.capture_view.clear();
+                                    self.status = format!(
+                                        "Capture OK — {} ({kb} Ko, aucune vignette JPEG trouvée — Enregistrer)",
+                                        shot.suggested_name
+                                    );
+                                }
+                            }
                             self.panels.last_capture =
                                 Some((shot.suggested_name, shot.data));
                         }

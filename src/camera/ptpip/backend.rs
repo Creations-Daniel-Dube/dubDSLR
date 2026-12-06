@@ -117,18 +117,135 @@ impl PtpIpBackend {
     }
 
     async fn wait_object_added(&mut self, attempts: usize) -> Result<u32> {
-        for _ in 0..attempts {
-            let events = self.poll_events().await?;
-            for ev in events {
-                if let EosEvent::ObjectAdded { handle } = ev {
-                    return Ok(handle);
+        for i in 0..attempts {
+            match self.poll_events().await {
+                Ok(events) => {
+                    for ev in &events {
+                        if let EosEvent::ObjectAdded { handle } = *ev {
+                            tracing::info!(handle, attempt = i, "object ready for transfer");
+                            return Ok(handle);
+                        }
+                        if let EosEvent::Other { code } = *ev {
+                            tracing::debug!(
+                                attempt = i,
+                                code = format!("0x{code:04x}"),
+                                "EOS event while waiting for object"
+                            );
+                        }
+                    }
                 }
+                Err(e) => tracing::warn!(error = %e, attempt = i, "GetEvent during capture wait"),
             }
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(120)).await;
         }
         Err(Error::PtpIp(
-            "timed out waiting for ObjectAdded after capture".into(),
+            "timed out waiting for ObjectAdded/RequestTransfer after capture".into(),
         ))
+    }
+
+    async fn set_device_prop_retry(&mut self, prop: u32, value: u32, tries: usize) -> Result<()> {
+        let mut last = None;
+        for i in 0..tries {
+            match self.set_device_prop(prop, value).await {
+                Ok(()) => return Ok(()),
+                Err(Error::PtpResponse { code: 0x2019, .. }) => {
+                    tracing::debug!(attempt = i, prop = format!("0x{prop:x}"), "DeviceBusy set_prop");
+                    let _ = self.poll_events().await;
+                    sleep(Duration::from_millis(200 + i as u64 * 100)).await;
+                    last = Some(Error::PtpResponse {
+                        code: 0x2019,
+                        message: "DeviceBusy".into(),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::PtpIp("set_device_prop_retry failed".into())))
+    }
+
+    async fn no_data_retry(&mut self, opcode: u16, params: &[u32], tries: usize) -> Result<()> {
+        let mut last = None;
+        for i in 0..tries {
+            match self.session()?.no_data(opcode, params).await {
+                Ok(_) => return Ok(()),
+                Err(Error::PtpResponse { code: 0x2019, .. })
+                | Err(Error::PtpResponse { code: 0xA102, .. }) => {
+                    tracing::debug!(
+                        attempt = i,
+                        opcode = format!("0x{opcode:04x}"),
+                        "busy/not-ready"
+                    );
+                    let _ = self.poll_events().await;
+                    sleep(Duration::from_millis(250 + i as u64 * 100)).await;
+                    last = Some(Error::PtpIp(format!("opcode 0x{opcode:04x} busy")));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::PtpIp("no_data_retry failed".into())))
+    }
+
+    async fn settle_after_liveview(&mut self) -> Result<()> {
+        // Mirror-down on a 6D can take >1s; keep draining events until props succeed.
+        sleep(Duration::from_millis(800)).await;
+        for i in 0..15 {
+            let _ = self.poll_events().await;
+            let _ = self
+                .session()?
+                .no_data(EOS_OC_KEEP_DEVICE_ON, &[])
+                .await;
+            // Probe readiness with a harmless capture-dest read via set of current/host.
+            match self
+                .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 1)
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(attempt = i, "camera ready after live view");
+                    return Ok(());
+                }
+                Err(_) => sleep(Duration::from_millis(200)).await,
+            }
+        }
+        tracing::warn!("camera still busy after live view settle — continuing anyway");
+        Ok(())
+    }
+
+    /// Download an object; Canon Wi-Fi wants Data Phase = No Data (same as GetEvent).
+    async fn download_object(&mut self, handle: u32) -> Result<Vec<u8>> {
+        let attempts: &[(u16, &[u32])] = &[
+            (PTP_OC_GET_OBJECT, &[handle]),
+            (EOS_OC_GET_OBJECT, &[handle]),
+            // GetPartialObject: handle, offset, max size
+            (EOS_OC_GET_PARTIAL_OBJECT, &[handle, 0, 0xFFFF_FFFF]),
+        ];
+        let mut last_err = None;
+        for (opcode, params) in attempts {
+            match self
+                .session()?
+                .transaction(*opcode, super::framing::DATA_PHASE_NO, params, None)
+                .await
+            {
+                Ok((_, data)) if !data.is_empty() => {
+                    tracing::info!(
+                        opcode = format!("0x{opcode:04x}"),
+                        bytes = data.len(),
+                        handle,
+                        "object downloaded"
+                    );
+                    return Ok(data);
+                }
+                Ok(_) => {
+                    last_err = Some(Error::PtpIp(format!(
+                        "opcode 0x{opcode:04x} returned empty object"
+                    )));
+                }
+                Err(e) => {
+                    tracing::debug!(opcode = format!("0x{opcode:04x}"), error = %e, "download attempt");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error::PtpIp("download failed".into())))
     }
 
     fn extract_jpeg(data: &[u8]) -> Result<Vec<u8>> {
@@ -234,39 +351,66 @@ impl Camera for PtpIpBackend {
     }
 
     async fn capture(&mut self) -> Result<CaptureResult> {
-        // Prefer host+card so we can download immediately.
+        let was_liveview = self.liveview;
+
+        // 6D Wi-Fi: shooting *while* EVF is up is the reliable path.
+        // Leaving LV and shooting immediately hits DeviceBusy while the mirror drops.
+        if was_liveview {
+            tracing::info!("capturing while live view is active");
+        } else {
+            // If LV was just stopped by the UI, give the body time to settle.
+            self.settle_after_liveview().await?;
+        }
+
+        let _ = self.session()?.no_data(EOS_OC_KEEP_DEVICE_ON, &[]).await;
+
+        // Prefer BOTH so card + PC get the file; fall back to HOST with retries.
+        if let Err(e) = self
+            .set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH, 8)
+            .await
+        {
+            tracing::warn!(error = %e, "capture dest BOTH failed; trying HOST");
+            self.set_device_prop_retry(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_HOST, 8)
+                .await?;
+        }
+        let _ = self.poll_events().await;
+
+        // Half-press then full press (no AF on full press if AF path is busy).
         let _ = self
-            .set_device_prop(EOS_DPC_CAPTURE_DEST, CAPTURE_DEST_BOTH)
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[1, 0], 5)
+            .await;
+        sleep(Duration::from_millis(250)).await;
+        if let Err(e) = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 0], 5)
+            .await
+        {
+            tracing::warn!(error = %e, "full press with AF failed; trying without AF");
+            self.no_data_retry(EOS_OC_REMOTE_RELEASE_ON, &[2, 1], 5)
+                .await?;
+        }
+        // Shutter time — allow long exposures a bit of headroom.
+        sleep(Duration::from_millis(400)).await;
+        let _ = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[2], 3)
+            .await;
+        let _ = self
+            .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[1], 3)
             .await;
 
-        // Full press with AF (param1=2, param2=0)
-        self.session()?
-            .no_data(EOS_OC_REMOTE_RELEASE_ON, &[2, 0])
-            .await?;
-        sleep(Duration::from_millis(50)).await;
-        let _ = self
-            .session()?
-            .no_data(EOS_OC_REMOTE_RELEASE_OFF, &[2])
-            .await;
-
-        let handle = match self.wait_object_added(50).await {
+        let handle = match self.wait_object_added(100).await {
             Ok(h) => h,
-            Err(_) => {
-                // Fallback: single Capture opcode
-                self.session()?.no_data(EOS_OC_CAPTURE, &[]).await?;
-                self.wait_object_added(50).await?
+            Err(wait_err) => {
+                tracing::warn!(error = %wait_err, "no transfer event; trying EOS Capture opcode");
+                self.no_data_retry(EOS_OC_CAPTURE, &[], 5).await?;
+                self.wait_object_added(100).await.map_err(|e| {
+                    Error::PtpIp(format!(
+                        "capture failed ({wait_err}); fallback also failed ({e})"
+                    ))
+                })?
             }
         };
 
-        let data = match self.session()?.get_data(EOS_OC_GET_OBJECT, &[handle]).await {
-            Ok(d) if !d.is_empty() => d,
-            _ => {
-                self.session()?
-                    .get_data(PTP_OC_GET_OBJECT, &[handle])
-                    .await?
-            }
-        };
-
+        let data = self.download_object(handle).await?;
         let _ = self
             .session()?
             .no_data(EOS_OC_TRANSFER_COMPLETE, &[handle])
@@ -274,6 +418,8 @@ impl Camera for PtpIpBackend {
 
         let suggested_name = if data.starts_with(&[0xFF, 0xD8]) {
             format!("IMG_{handle:08X}.JPG")
+        } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+            format!("IMG_{handle:08X}.CR2")
         } else {
             format!("IMG_{handle:08X}.BIN")
         };
@@ -385,7 +531,7 @@ impl Camera for PtpIpBackend {
 enum EosEvent {
     ObjectAdded { handle: u32 },
     PropChanged { code: u32, value: u32 },
-    Other,
+    Other { code: u32 },
 }
 
 fn parse_eos_events(data: &[u8]) -> Vec<EosEvent> {
@@ -398,13 +544,21 @@ fn parse_eos_events(data: &[u8]) -> Vec<EosEvent> {
         }
         let ev_type = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap());
         if seg_len == 8 && ev_type == 0 {
-            // end marker variants
             break;
         }
         match ev_type {
-            EOS_EVENT_OBJECT_ADDED if seg_len >= 12 => {
+            EOS_EVENT_OBJECT_ADDED
+            | EOS_EVENT_OBJECT_ADDED_64
+            | EOS_EVENT_REQUEST_TRANSFER
+            | EOS_EVENT_REQUEST_TRANSFER_DT
+            | EOS_EVENT_REQUEST_TRANSFER_64
+                if seg_len >= 12 =>
+            {
+                // Handle is at offset +8 within the record (after size+type).
                 let handle = u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap());
-                out.push(EosEvent::ObjectAdded { handle });
+                if handle != 0 {
+                    out.push(EosEvent::ObjectAdded { handle });
+                }
             }
             EOS_EVENT_PROP_CHANGED if seg_len >= 16 => {
                 let code = u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap());
@@ -412,7 +566,7 @@ fn parse_eos_events(data: &[u8]) -> Vec<EosEvent> {
                 out.push(EosEvent::PropChanged { code, value });
             }
             0 => break,
-            _ => out.push(EosEvent::Other),
+            code => out.push(EosEvent::Other { code }),
         }
         i += seg_len;
     }

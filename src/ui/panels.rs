@@ -37,6 +37,8 @@ pub struct ControlPanels {
     pub props_busy: bool,
     pub shoot_busy: bool,
     pub live_running: Arc<AtomicBool>,
+    /// When true, stopping the poller leaves camera EVF on (for still capture).
+    pub live_keep_evf: Arc<AtomicBool>,
     pub live_interval_ms: u64,
     pub live_view: JpegView,
     pub capture_view: JpegView,
@@ -56,6 +58,7 @@ impl ControlPanels {
             props_busy: false,
             shoot_busy: false,
             live_running: Arc::new(AtomicBool::new(false)),
+            live_keep_evf: Arc::new(AtomicBool::new(false)),
             live_interval_ms: 200,
             live_view: JpegView::default(),
             capture_view: JpegView::default(),
@@ -67,6 +70,7 @@ impl ControlPanels {
     }
 
     pub fn on_disconnect(&mut self, bridge: &JobBridge) {
+        self.live_keep_evf.store(false, Ordering::SeqCst);
         bridge.stop_liveview_flag(&self.live_running);
         self.live_view.clear();
         self.capture_view.clear();
@@ -96,6 +100,7 @@ impl ControlPanels {
                     .add_enabled(!disconnecting, egui::Button::new("Déconnecter"))
                     .clicked()
                 {
+                    self.live_keep_evf.store(false, Ordering::SeqCst);
                     bridge.stop_liveview_flag(&self.live_running);
                     want_disconnect = true;
                 }
@@ -163,14 +168,17 @@ impl ControlPanels {
                     .add(egui::Button::new("Démarrer").fill(OK))
                     .clicked()
                 {
+                    self.live_keep_evf.store(false, Ordering::SeqCst);
                     bridge.start_liveview(
                         ctx,
                         camera.clone(),
                         self.live_running.clone(),
+                        self.live_keep_evf.clone(),
                         self.live_interval_ms,
                     );
                 }
             } else if ui.button("Arrêter").clicked() {
+                self.live_keep_evf.store(false, Ordering::SeqCst);
                 bridge.stop_liveview_flag(&self.live_running);
             }
             ui.label("Intervalle");
@@ -279,6 +287,12 @@ impl ControlPanels {
                 )
                 .clicked()
             {
+                // Pause EVF *polling* but keep the camera in live view for the shot.
+                if self.live_running.load(Ordering::SeqCst) {
+                    self.live_keep_evf.store(true, Ordering::SeqCst);
+                    bridge.stop_liveview_flag(&self.live_running);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
                 self.shoot_busy = true;
                 bridge.capture(ctx, camera.clone());
             }
