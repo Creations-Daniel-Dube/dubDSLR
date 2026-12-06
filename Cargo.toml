@@ -1,6 +1,31 @@
 [package]
-name = "dubDSLR"
+name = "dubdslr"
 version = "0.2.20261206"
 edition = "2024"
+description = "Canon EOS Wi-Fi remote control (PTP/IP + CCAPI)"
+license = "MIT"
+
+[[bin]]
+name = "dubDSLR"
+path = "src/main.rs"
+
+[lib]
+name = "dubdslr"
+path = "src/lib.rs"
 
 [dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
