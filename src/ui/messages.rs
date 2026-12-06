@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use dubdslr::camera::{CameraProps, PropKind};
+use dubdslr::camera::{CameraProps, PendingObject, PropKind};
 use dubdslr::discovery::DiscoveredCamera;
 use dubdslr::manager::BackendKind;
 
@@ -34,6 +34,14 @@ pub enum CommCmd {
         value: String,
     },
     Capture,
+    /// Full download of a previously queued object (RAW, etc.).
+    DownloadPending {
+        handle: u32,
+    },
+    /// Skip / TransferComplete without downloading.
+    DismissPending {
+        handle: u32,
+    },
     StartLive {
         interval_ms: u64,
     },
@@ -55,10 +63,16 @@ pub enum CommCmd {
 
 /// Heavy CPU jobs for the process worker (never block UI or PTP I/O).
 pub enum ProcessJob {
-    CaptureDone {
+    /// Decode JPEG preview after a quick capture.
+    CapturePreview {
+        preview_jpeg: Vec<u8>,
+        suggested_name: String,
+        pending: Vec<PendingObject>,
+    },
+    /// Decode optional vignette after a full on-demand download (save is UI-side).
+    DownloadedFile {
         data: Vec<u8>,
         suggested_name: String,
-        preview_jpeg: Option<Vec<u8>>,
     },
 }
 
@@ -74,14 +88,24 @@ pub enum UiMsg {
     DisconnectFailed(String),
     Props(Result<CameraProps, String>),
     PropSet(Result<(), String>),
-    /// Full capture finished (file + optional decoded preview).
+    /// Quick capture: JPEG preview ready; RAW may still be pending.
     Captured {
+        name: String,
+        preview_jpeg: Vec<u8>,
+        preview: Option<RgbaFrame>,
+        pending: Vec<PendingObject>,
+        error: Option<String>,
+    },
+    CaptureFailed(String),
+    /// Full file pulled on demand.
+    Downloaded {
         name: String,
         data: Vec<u8>,
         preview: Option<RgbaFrame>,
         error: Option<String>,
     },
-    CaptureFailed(String),
+    DownloadFailed(String),
+    PendingDismissed(u32),
     /// TCP/PTP session died — UI must return to the connect screen.
     SessionLost(String),
     #[allow(dead_code)]

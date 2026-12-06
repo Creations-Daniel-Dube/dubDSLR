@@ -53,12 +53,63 @@ impl Default for CameraProps {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Jpeg,
+    Raw,
+    Other,
+}
+
+impl ObjectKind {
+    pub fn from_ptp_format(format: Option<u16>) -> Self {
+        match format {
+            Some(0x3801) | Some(0x3804) => Self::Jpeg, // Exif/JPEG, JFIF
+            Some(0xB103) | Some(0xB108) | Some(0xB10A) => Self::Raw, // CR2 / CR3-ish
+            _ => Self::Other,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPG",
+            Self::Raw => "CR2",
+            Self::Other => "BIN",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPEG",
+            Self::Raw => "RAW",
+            Self::Other => "fichier",
+        }
+    }
+}
+
+/// Object still on the transfer queue — download on demand (avoids multi‑MB RAW on Wi‑Fi).
+#[derive(Debug, Clone)]
+pub struct PendingObject {
+    pub handle: u32,
+    pub format: Option<u16>,
+    pub kind: ObjectKind,
+    pub name: String,
+    pub size_hint: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureResult {
+    /// Fast preview for the UI (JPEG bytes).
+    pub preview_jpeg: Vec<u8>,
+    pub suggested_name: String,
+    /// Full files (typically RAW) left for later download in this session.
+    pub pending: Vec<PendingObject>,
+    /// False when the camera closed TCP after the transfer (common on 6D Wi-Fi + CR2).
+    pub session_alive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedObject {
     pub data: Vec<u8>,
     pub suggested_name: String,
-    /// Optional JPEG suitable for on-screen vignette (extracted early from RAW if needed).
-    pub preview_jpeg: Option<Vec<u8>>,
-    /// False when the camera closed TCP after the transfer (common on 6D Wi-Fi + CR2).
     pub session_alive: bool,
 }

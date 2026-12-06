@@ -167,14 +167,17 @@ impl DubDslrApp {
                 }
                 UiMsg::Captured {
                     name,
-                    data,
+                    preview_jpeg,
                     preview,
+                    pending,
                     error,
                 } => {
                     self.panels.shoot_busy = false;
                     self.panels.download_bytes = None;
                     self.panels.live_running = false;
-                    let kb = data.len() / 1024;
+                    let kb = preview_jpeg.len() / 1024;
+                    let n_pending = pending.len();
+                    self.panels.pending = pending;
                     if let Some(frame) = preview {
                         if let Err(e) =
                             self.panels
@@ -185,15 +188,18 @@ impl DubDslrApp {
                         } else {
                             self.error = error;
                         }
-                        self.status = format!("Capture OK — {name} ({kb} Ko)");
                     } else {
                         self.panels.capture_view.clear();
                         self.error = error;
-                        self.status = format!(
-                            "Capture OK — {name} ({kb} Ko, pas de vignette — Enregistrer)"
-                        );
                     }
-                    self.panels.last_capture = Some((name, data));
+                    self.status = if n_pending > 0 {
+                        format!(
+                            "Aperçu OK — {name} ({kb} Ko) · {n_pending} fichier(s) en attente"
+                        )
+                    } else {
+                        format!("Aperçu OK — {name} ({kb} Ko)")
+                    };
+                    self.panels.last_preview = Some((name, preview_jpeg));
                 }
                 UiMsg::CaptureFailed(e) => {
                     self.panels.shoot_busy = false;
@@ -201,10 +207,60 @@ impl DubDslrApp {
                     self.error = Some(e);
                     self.status = "Capture échouée.".into();
                 }
+                UiMsg::Downloaded {
+                    name,
+                    data,
+                    preview,
+                    error,
+                } => {
+                    self.panels.download_busy = None;
+                    self.panels.download_bytes = None;
+                    self.panels.pending.retain(|p| p.name != name);
+                    let kb = data.len() / 1024;
+                    if let Some(frame) = preview {
+                        let _ = self
+                            .panels
+                            .capture_view
+                            .update_from_rgba(ctx, "capture", &frame);
+                    }
+                    self.error = error;
+                    self.status = format!("Téléchargé — {name} ({kb} Ko)");
+                    let suggested = name.clone();
+                    std::thread::Builder::new()
+                        .name("dubdslr-save-full".into())
+                        .spawn(move || {
+                            let mut dlg = rfd::FileDialog::new().set_file_name(&suggested);
+                            if suggested.to_ascii_lowercase().ends_with(".cr2") {
+                                dlg = dlg.add_filter("Canon RAW", &["cr2"]);
+                            }
+                            dlg = dlg.add_filter("JPEG", &["jpg", "jpeg"]);
+                            if let Some(path) = dlg.save_file() {
+                                if let Err(e) = std::fs::write(&path, &data) {
+                                    tracing::error!(error = %e, "save download");
+                                } else {
+                                    tracing::info!(path = %path.display(), "saved download");
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                UiMsg::DownloadFailed(e) => {
+                    self.panels.download_busy = None;
+                    self.panels.download_bytes = None;
+                    self.error = Some(e);
+                    self.status = "Téléchargement échoué.".into();
+                }
+                UiMsg::PendingDismissed(handle) => {
+                    self.panels.pending.retain(|p| p.handle != handle);
+                    if self.panels.download_busy == Some(handle) {
+                        self.panels.download_busy = None;
+                    }
+                }
                 UiMsg::SessionLost(e) => {
                     self.disconnecting = false;
                     self.connect.connecting = false;
                     self.panels.shoot_busy = false;
+                    self.panels.download_busy = None;
                     self.panels.download_bytes = None;
                     self.panels.on_disconnect(&self.bridge);
                     self.screen = Screen::Connect;
@@ -319,6 +375,7 @@ impl eframe::App for DubDslrApp {
             || self.panels.live_running
             || self.panels.props_busy
             || self.panels.shoot_busy
+            || self.panels.download_busy.is_some()
         {
             ctx.request_repaint();
         } else {

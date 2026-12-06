@@ -211,7 +211,7 @@ pub fn spawn(
                             pause_live_poller(&live_running, &mut live_task).await;
                             let _ = ui_tx.send(UiMsg::LivePaused);
                             let _ = ui_tx.send(UiMsg::Status(
-                                "Capture… (RAW ~20 Mo ≈ 30–90 s en Wi-Fi)".into(),
+                                "Capture… aperçu JPEG (RAW en attente)".into(),
                             ));
                             tracing::info!("live view poller paused — EVF left on for capture");
 
@@ -223,55 +223,48 @@ pub fn spawn(
                             match result {
                                 Ok(shot) => {
                                     let need_reconnect = !shot.session_alive;
+                                    let n_pending = shot.pending.len();
                                     let _ = ui_tx.send(UiMsg::Status(format!(
-                                        "Traitement vignette — {} ({} Ko)…",
+                                        "Aperçu {} ({} Ko){}…",
                                         shot.suggested_name,
-                                        shot.data.len() / 1024
+                                        shot.preview_jpeg.len() / 1024,
+                                        if n_pending > 0 {
+                                            format!(" — {n_pending} fichier(s) à télécharger")
+                                        } else {
+                                            String::new()
+                                        }
                                     )));
-                                    let _ = capture_job_tx.send(ProcessJob::CaptureDone {
-                                        data: shot.data,
-                                        suggested_name: shot.suggested_name,
+                                    let _ = capture_job_tx.send(ProcessJob::CapturePreview {
                                         preview_jpeg: shot.preview_jpeg,
+                                        suggested_name: shot.suggested_name,
+                                        pending: shot.pending,
                                     });
                                     if need_reconnect {
-                                        // 6D often drops Wi-Fi after a ~20 Mo CR2 — reconnect quietly.
+                                        // Pending RAW handles die with the session — drop them.
                                         camera = None;
                                         if let Some(conn) = last_conn.clone() {
                                             let _ = ui_tx.send(UiMsg::Status(
-                                                "Capture OK — reconnexion Wi-Fi…".into(),
+                                                "Aperçu OK — reconnexion Wi-Fi…".into(),
                                             ));
                                             match try_reconnect(&conn).await {
                                                 Ok(cam) => {
-                                                    let (backend_name, target) = {
-                                                        let g = cam.lock().await;
-                                                        (
-                                                            g.backend_name().to_string(),
-                                                            g.target().to_string(),
-                                                        )
-                                                    };
                                                     camera = Some(cam);
-                                                    let _ = ui_tx.send(UiMsg::Status(format!(
-                                                        "Reconnecté — {backend_name} @ {target}"
-                                                    )));
-                                                    tracing::info!(
-                                                        "auto-reconnected after RAW download"
-                                                    );
+                                                    let _ = ui_tx.send(UiMsg::Status(
+                                                        "Reconnecté (fichiers RAW en attente perdus — re-déclencher ou carte SD)."
+                                                            .into(),
+                                                    ));
                                                 }
                                                 Err(e) => {
-                                                    tracing::warn!(
-                                                        error = %e,
-                                                        "auto-reconnect after capture failed"
-                                                    );
                                                     let _ = ui_tx.send(UiMsg::SessionLost(
                                                         format!(
-                                                            "Capture OK, mais Wi-Fi coupé ({e}). Reconnectez."
+                                                            "Aperçu OK, Wi-Fi coupé ({e}). Reconnectez."
                                                         ),
                                                     ));
                                                 }
                                             }
                                         } else {
                                             let _ = ui_tx.send(UiMsg::SessionLost(
-                                                "Capture OK, mais session Wi-Fi coupée. Reconnectez."
+                                                "Aperçu OK, session Wi-Fi coupée. Reconnectez."
                                                     .into(),
                                             ));
                                         }
@@ -282,11 +275,7 @@ pub fn spawn(
                                     let _ = ui_tx.send(UiMsg::CaptureFailed(e.clone()));
                                     if dead {
                                         camera = None;
-                                        // Try one reconnect before kicking the UI out.
                                         if let Some(conn) = last_conn.clone() {
-                                            let _ = ui_tx.send(UiMsg::Status(
-                                                "Session coupée — tentative de reconnexion…".into(),
-                                            ));
                                             match try_reconnect(&conn).await {
                                                 Ok(cam) => {
                                                     camera = Some(cam);
@@ -303,6 +292,84 @@ pub fn spawn(
                                         } else {
                                             let _ = ui_tx.send(UiMsg::SessionLost(e));
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        CommCmd::DownloadPending { handle } => {
+                            if let Some(cam) = &camera {
+                                pause_live_poller(&live_running, &mut live_task).await;
+                                let _ = ui_tx.send(UiMsg::Status(
+                                    "Téléchargement fichier complet (RAW peut prendre 30–90 s)…"
+                                        .into(),
+                                ));
+                                let cam = cam.clone();
+                                let result = {
+                                    let mut g = cam.lock().await;
+                                    g.download_pending(handle)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                };
+                                match result {
+                                    Ok(file) => {
+                                        let need_reconnect = !file.session_alive;
+                                        let _ = capture_job_tx.send(ProcessJob::DownloadedFile {
+                                            data: file.data,
+                                            suggested_name: file.suggested_name,
+                                        });
+                                        if need_reconnect {
+                                            camera = None;
+                                            if let Some(conn) = last_conn.clone() {
+                                                let _ = ui_tx.send(UiMsg::Status(
+                                                    "Fichier OK — reconnexion…".into(),
+                                                ));
+                                                match try_reconnect(&conn).await {
+                                                    Ok(cam) => {
+                                                        camera = Some(cam);
+                                                        let _ = ui_tx.send(UiMsg::Status(
+                                                            "Reconnecté après téléchargement.".into(),
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = ui_tx.send(UiMsg::SessionLost(
+                                                            format!(
+                                                                "Fichier OK, Wi-Fi coupé ({e}). Reconnectez."
+                                                            ),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let dead = is_session_dead(&e);
+                                        let _ = ui_tx.send(UiMsg::DownloadFailed(e.clone()));
+                                        if dead {
+                                            camera = None;
+                                            let _ = ui_tx.send(UiMsg::SessionLost(e));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        CommCmd::DismissPending { handle } => {
+                            if let Some(cam) = &camera {
+                                let result = {
+                                    let mut g = cam.lock().await;
+                                    g.dismiss_pending(handle)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        let _ = ui_tx.send(UiMsg::PendingDismissed(handle));
+                                        let _ = ui_tx.send(UiMsg::Status(
+                                            "Fichier ignoré (reste sur la carte si BOTH)."
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let _ = ui_tx.send(UiMsg::DownloadFailed(e));
                                     }
                                 }
                             }

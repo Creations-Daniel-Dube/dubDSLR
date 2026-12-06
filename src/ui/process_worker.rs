@@ -30,8 +30,6 @@ impl ProcessHub {
 
         let mut handles = Vec::new();
 
-        // One live decoder: serial decode avoids older frames overwriting newer RGBA.
-        // Latest-wins on the JPEG slot still drops backlog while this thread is busy.
         {
             let jin = live_jpeg_in.clone();
             let jout = live_rgba_out.clone();
@@ -41,7 +39,6 @@ impl ProcessHub {
                     tracing::info!("live decode worker started");
                     while !jin.is_closed() {
                         if let Some(jpeg) = jin.wait_take(Duration::from_millis(50)) {
-                            // Prefer a frame that arrived while we were waking up.
                             let jpeg = jin.take().unwrap_or(jpeg);
                             match decode_rgba(&jpeg) {
                                 Ok(frame) => jout.push(frame),
@@ -55,7 +52,6 @@ impl ProcessHub {
             handles.push(h);
         }
 
-        // Capture / heavy jobs pool — fair queue across remaining cores.
         let capture_workers = parallelism.saturating_sub(1).max(2);
         let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
         for i in 0..capture_workers {
@@ -71,7 +67,7 @@ impl ProcessHub {
                             guard.recv()
                         };
                         let Ok(job) = job else { break };
-                        handle_capture_job(job, &ui);
+                        handle_job(job, &ui);
                     }
                     tracing::info!(worker = i, "capture process worker stopped");
                 })
@@ -99,27 +95,41 @@ impl ProcessHub {
     }
 }
 
-fn handle_capture_job(job: ProcessJob, ui_tx: &Sender<UiMsg>) {
+fn handle_job(job: ProcessJob, ui_tx: &Sender<UiMsg>) {
     match job {
-        ProcessJob::CaptureDone {
+        ProcessJob::CapturePreview {
+            preview_jpeg,
+            suggested_name,
+            pending,
+        } => {
+            let (preview, error) = match decode_rgba(&preview_jpeg) {
+                Ok(frame) => (Some(frame), None),
+                Err(e) => (
+                    None,
+                    Some(format!("Aperçu illisible ({e}).")),
+                ),
+            };
+            let _ = ui_tx.send(UiMsg::Captured {
+                name: suggested_name,
+                preview_jpeg,
+                preview,
+                pending,
+                error,
+            });
+        }
+        ProcessJob::DownloadedFile {
             data,
             suggested_name,
-            preview_jpeg,
         } => {
-            let jpeg = preview_jpeg.or_else(|| dubdslr::jpeg_vignette(&data));
+            let jpeg = dubdslr::jpeg_vignette(&data);
             let (preview, error) = match jpeg {
                 Some(j) => match decode_rgba(&j) {
                     Ok(frame) => (Some(frame), None),
-                    Err(e) => (
-                        None,
-                        Some(format!(
-                            "Vignette illisible ({e}). Ne pas éteindre la caméra pendant le transfert."
-                        )),
-                    ),
+                    Err(e) => (None, Some(format!("Vignette illisible ({e})."))),
                 },
                 None => (None, None),
             };
-            let _ = ui_tx.send(UiMsg::Captured {
+            let _ = ui_tx.send(UiMsg::Downloaded {
                 name: suggested_name,
                 data,
                 preview,

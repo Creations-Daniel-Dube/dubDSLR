@@ -189,9 +189,29 @@ async fn main() -> Result<()> {
             let mut guard = cam.lock().await;
             let shot = guard.capture().await?;
             let path = output.unwrap_or_else(|| PathBuf::from(&shot.suggested_name));
-            std::fs::write(&path, &shot.data)
+            std::fs::write(&path, &shot.preview_jpeg)
                 .with_context(|| format!("write {}", path.display()))?;
-            println!("saved {} ({} bytes)", path.display(), shot.data.len());
+            println!(
+                "saved preview {} ({} bytes)",
+                path.display(),
+                shot.preview_jpeg.len()
+            );
+            for pending in shot.pending {
+                println!(
+                    "downloading pending {} ({})…",
+                    pending.name,
+                    pending.kind.label()
+                );
+                let file = guard.download_pending(pending.handle).await?;
+                let raw_path = path.with_file_name(&file.suggested_name);
+                std::fs::write(&raw_path, &file.data)
+                    .with_context(|| format!("write {}", raw_path.display()))?;
+                println!(
+                    "saved {} ({} bytes)",
+                    raw_path.display(),
+                    file.data.len()
+                );
+            }
             guard.disconnect().await?;
         }
         Commands::Liveview {

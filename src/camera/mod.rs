@@ -4,7 +4,9 @@ pub mod ptpip;
 
 use async_trait::async_trait;
 
-pub use props::{CameraProps, CaptureResult, PropKind};
+pub use props::{
+    CameraProps, CaptureResult, DownloadedObject, ObjectKind, PendingObject, PropKind,
+};
 
 use crate::error::Result;
 
@@ -15,7 +17,12 @@ pub trait Camera: Send {
     async fn disconnect(&mut self) -> Result<()>;
     async fn get_props(&mut self) -> Result<CameraProps>;
     async fn set_prop(&mut self, prop: PropKind, value: &str) -> Result<()>;
+    /// Shoot and return a JPEG preview quickly; large RAW stays in `pending`.
     async fn capture(&mut self) -> Result<CaptureResult>;
+    /// Pull a previously pending object (full file).
+    async fn download_pending(&mut self, handle: u32) -> Result<DownloadedObject>;
+    /// Release a pending transfer without downloading (TransferComplete / skip).
+    async fn dismiss_pending(&mut self, handle: u32) -> Result<()>;
     async fn start_liveview(&mut self) -> Result<()>;
     async fn stop_liveview(&mut self) -> Result<()>;
     async fn next_frame(&mut self) -> Result<Vec<u8>>;

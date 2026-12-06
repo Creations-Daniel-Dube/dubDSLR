@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::time::sleep;
 
-use crate::camera::props::{CameraProps, CaptureResult, PropKind};
+use crate::camera::props::{CameraProps, CaptureResult, DownloadedObject, PropKind};
 use crate::camera::Camera;
 use crate::error::{Error, Result};
 
@@ -192,11 +192,11 @@ impl CcapiBackend {
             .next()
             .unwrap_or("capture.jpg")
             .to_string();
-        let preview_jpeg = crate::preview::jpeg_vignette(&data);
+        let preview_jpeg = crate::preview::jpeg_vignette(&data).unwrap_or(data);
         Ok(CaptureResult {
-            data,
-            suggested_name,
             preview_jpeg,
+            suggested_name,
+            pending: Vec::new(),
             session_alive: true,
         })
     }
@@ -299,6 +299,18 @@ impl Camera for CcapiBackend {
         // Allow write to card / event to surface
         sleep(Duration::from_millis(800)).await;
         self.download_latest_still().await
+    }
+
+    async fn download_pending(&mut self, handle: u32) -> Result<DownloadedObject> {
+        let _ = handle;
+        Err(Error::Ccapi(
+            "téléchargement différé non supporté via CCAPI dans cette version".into(),
+        ))
+    }
+
+    async fn dismiss_pending(&mut self, handle: u32) -> Result<()> {
+        let _ = handle;
+        Ok(())
     }
 
     async fn start_liveview(&mut self) -> Result<()> {

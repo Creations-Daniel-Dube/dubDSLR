@@ -47,6 +47,14 @@ impl JobBridge {
         let _ = self.comm.send(CommCmd::Capture);
     }
 
+    pub fn download_pending(&self, handle: u32) {
+        let _ = self.comm.send(CommCmd::DownloadPending { handle });
+    }
+
+    pub fn dismiss_pending(&self, handle: u32) {
+        let _ = self.comm.send(CommCmd::DismissPending { handle });
+    }
+
     pub fn start_liveview(&self, interval_ms: u64) {
         let _ = self.comm.send(CommCmd::StartLive { interval_ms });
     }
