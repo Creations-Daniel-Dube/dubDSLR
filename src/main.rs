@@ -1,3 +1,5 @@
+mod ui;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,7 +12,13 @@ use dubdslr::manager::{open_camera, require_host, BackendKind};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "dubDSLR", version, about = "Canon EOS Wi-Fi remote (PTP/IP + CCAPI)")]
+#[command(
+    name = "dubDSLR",
+    version,
+    about = "Canon EOS Wi-Fi remote (PTP/IP + CCAPI)",
+    subcommand_required = false,
+    arg_required_else_help = false
+)]
 struct Cli {
     /// Camera IP or host:port
     #[arg(global = true, long, short = 'H')]
@@ -25,7 +33,7 @@ struct Cli {
     name: String,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -82,7 +90,11 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return ui::run(cli.backend, cli.name);
+    };
+
+    match command {
         Commands::Discover { seconds } => {
             let cams = discovery::discover(Duration::from_secs(seconds))
                 .await

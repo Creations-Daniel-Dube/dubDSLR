@@ -33,6 +33,18 @@ Binary: `target\release\dubDSLR.exe`
 
 `--backend auto` (default) probes CCAPI first, then falls back to PTP/IP.
 
+## UI
+
+Sans sous-commande, une interface egui s’ouvre :
+
+```powershell
+dubDSLR
+# ou
+cargo run --release
+```
+
+Au lancement : recherche SSDP automatique, sélection d’une caméra (ou IP manuelle), connexion, puis onglets **Live view**, **Exposition**, **Capture** et **Identité**. Les sous-commandes CLI restent disponibles.
+
 ## CLI
 
 ```powershell
