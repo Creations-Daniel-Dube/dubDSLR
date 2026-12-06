@@ -30,7 +30,7 @@ impl ConnectScreen {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, bridge: &JobBridge, ctx: &egui::Context) {
+    pub fn show(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         ui.vertical_centered(|ui| {
             ui.add_space(12.0);
             ui.heading(RichText::new("dubDSLR").size(32.0).color(ACCENT));
@@ -53,7 +53,7 @@ impl ConnectScreen {
                 egui::vec2(left_w, avail_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    self.show_controls(ui, bridge, ctx);
+                    self.show_controls(ui, bridge);
                 },
             );
             ui.add_space(gap);
@@ -67,7 +67,7 @@ impl ConnectScreen {
         });
     }
 
-    fn show_controls(&mut self, ui: &mut egui::Ui, bridge: &JobBridge, ctx: &egui::Context) {
+    fn show_controls(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         egui::Frame::group(ui.style())
             .inner_margin(16.0)
             .show(ui, |ui| {
@@ -90,7 +90,7 @@ impl ConnectScreen {
                         self.discovering = true;
                         self.cameras.clear();
                         self.selected = None;
-                        bridge.discover(ctx, self.discover_seconds);
+                        bridge.discover(self.discover_seconds);
                     }
                     ui.add(
                         egui::DragValue::new(&mut self.discover_seconds)
@@ -177,7 +177,6 @@ impl ConnectScreen {
                     {
                         self.connecting = true;
                         bridge.connect(
-                            ctx,
                             self.host.trim().to_string(),
                             self.backend,
                             self.client_name.clone(),

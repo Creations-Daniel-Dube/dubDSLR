@@ -1,60 +1,73 @@
+mod comm_worker;
 mod connect;
 mod liveview;
+mod messages;
 mod panels;
+mod process_worker;
 mod session;
+mod slots;
 mod theme;
 
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use dubdslr::camera::CameraProps;
 use dubdslr::manager::BackendKind;
 use eframe::egui;
-use tokio::sync::Mutex;
 
 use connect::ConnectScreen;
+use messages::UiMsg;
 use panels::ControlPanels;
-use session::{IdentityInfo, JobBridge, UiMsg};
+use process_worker::ProcessHub;
+use session::{IdentityInfo, JobBridge};
 use theme::MUTED;
 
 enum Screen {
     Connect,
-    Control {
-        camera: Arc<Mutex<Box<dyn dubdslr::camera::Camera>>>,
-        backend: String,
-        target: String,
-    },
+    Control { backend: String, target: String },
 }
 
 pub struct DubDslrApp {
     bridge: JobBridge,
     rx: mpsc::Receiver<UiMsg>,
+    process: ProcessHub,
     screen: Screen,
     connect: ConnectScreen,
     panels: ControlPanels,
     status: String,
     error: Option<String>,
     disconnecting: bool,
+    _comm_thread: JoinHandle<()>,
 }
 
 impl DubDslrApp {
     fn new(cc: &eframe::CreationContext<'_>, backend: BackendKind, client_name: String) -> Self {
+        // Theme only — no network / disk / decode on the UI thread at startup.
         theme::apply(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        let (tx, rx) = mpsc::channel();
-        let bridge = JobBridge {
-            tx,
-            rt: tokio::runtime::Handle::current(),
-        };
+        let (ui_tx, ui_rx) = mpsc::channel::<UiMsg>();
+        let process = ProcessHub::spawn(ui_tx.clone());
+        let (comm_tx, comm_rx) = comm_worker::command_channel();
 
-        // Auto-start discovery on first paint.
-        bridge.discover(&cc.egui_ctx, 3);
+        let comm_thread = comm_worker::spawn(
+            comm_rx,
+            ui_tx,
+            process.live_jpeg_in.clone(),
+            process.job_tx.clone(),
+        );
+
+        let bridge = JobBridge { comm: comm_tx };
+        // Fire-and-forget discovery — never blocks first paint.
+        bridge.discover(3);
+
+        cc.egui_ctx.request_repaint();
 
         Self {
             bridge,
-            rx,
+            rx: ui_rx,
+            process,
             screen: Screen::Connect,
             connect: {
                 let mut c = ConnectScreen::new(backend, client_name);
@@ -62,14 +75,29 @@ impl DubDslrApp {
                 c
             },
             panels: ControlPanels::new(),
-            status: "Recherche des caméras…".into(),
+            status: "Démarrage multi-thread… recherche SSDP".into(),
             error: None,
             disconnecting: false,
+            _comm_thread: comm_thread,
         }
     }
 
     fn poll_messages(&mut self, ctx: &egui::Context) {
+        // Pull the newest decoded live frame (drop backlog automatically via slot).
+        if let Some(frame) = self.process.take_live_rgba() {
+            if let Err(e) = self
+                .panels
+                .live_view
+                .update_from_rgba(ctx, "liveview", &frame)
+            {
+                self.error = Some(e);
+            }
+            ctx.request_repaint();
+        }
+
+        let mut got = false;
         while let Ok(msg) = self.rx.try_recv() {
+            got = true;
             match msg {
                 UiMsg::DiscoverDone(result) => {
                     self.connect.discovering = false;
@@ -77,11 +105,12 @@ impl DubDslrApp {
                         Ok(cams) => {
                             let n = cams.len();
                             self.connect.cameras = cams;
-                            if n == 0 {
-                                self.status =
-                                    "Aucune caméra trouvée via SSDP.".into();
+                            self.status = if n == 0 {
+                                "Aucune caméra trouvée via SSDP.".into()
                             } else {
-                                self.status = format!("{n} caméra(s) trouvée(s).");
+                                format!("{n} caméra(s) trouvée(s).")
+                            };
+                            if n > 0 {
                                 self.error = None;
                             }
                         }
@@ -91,23 +120,14 @@ impl DubDslrApp {
                         }
                     }
                 }
-                UiMsg::Connected {
-                    camera,
-                    backend,
-                    target,
-                } => {
+                UiMsg::Connected { backend, target } => {
                     self.connect.connecting = false;
                     self.error = None;
                     self.status = format!("Connecté — {backend} @ {target}");
                     self.panels.identity_name_edit = self.connect.client_name.clone();
-                    self.screen = Screen::Control {
-                        camera: camera.clone(),
-                        backend,
-                        target,
-                    };
-                    // Prefetch exposure props
+                    self.screen = Screen::Control { backend, target };
                     self.panels.props_busy = true;
-                    self.bridge.refresh_props(ctx, camera);
+                    self.bridge.refresh_props();
                 }
                 UiMsg::ConnectFailed(e) => {
                     self.connect.connecting = false;
@@ -133,112 +153,80 @@ impl DubDslrApp {
                     match result {
                         Ok(props) => {
                             apply_props(&mut self.panels, &props);
-                            self.status = "Exposition mise à jour.".into();
                             self.error = None;
                         }
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.status = "Lecture des propriétés échouée.".into();
-                        }
+                        Err(e) => self.error = Some(e),
                     }
                 }
                 UiMsg::PropSet(result) => {
                     self.panels.props_busy = false;
-                    match result {
-                        Ok(()) => {
-                            self.status = "Propriété appliquée.".into();
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.status = "Échec d’écriture.".into();
-                        }
+                    if let Err(e) = result {
+                        self.error = Some(e);
                     }
                 }
-                UiMsg::Captured(result) => {
+                UiMsg::Captured {
+                    name,
+                    data,
+                    preview,
+                    error,
+                } => {
                     self.panels.shoot_busy = false;
-                    match result {
-                        Ok(shot) => {
-                            self.error = None;
-                            let kb = shot.data.len() / 1024;
-                            let rawish = !shot.data.starts_with(&[0xFF, 0xD8]);
-                            match dubdslr::jpeg_vignette(&shot.data) {
-                                Some(jpeg) => {
-                                    match self.panels.capture_view.update_from_jpeg(
-                                        ctx,
-                                        "capture",
-                                        &jpeg,
-                                    ) {
-                                        Ok(()) => {
-                                            self.status = if rawish {
-                                                format!(
-                                                    "Capture OK — {} ({kb} Ko RAW, vignette JPEG {} Ko)",
-                                                    shot.suggested_name,
-                                                    jpeg.len() / 1024
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Capture OK — {} ({kb} Ko)",
-                                                    shot.suggested_name
-                                                )
-                                            };
-                                        }
-                                        Err(e) => {
-                                            self.error = Some(e);
-                                            self.status = format!(
-                                                "Fichier reçu — {} ({kb} Ko), vignette illisible",
-                                                shot.suggested_name
-                                            );
-                                        }
-                                    }
-                                }
-                                None => {
-                                    self.panels.capture_view.clear();
-                                    self.status = format!(
-                                        "Capture OK — {} ({kb} Ko, aucune vignette JPEG trouvée — Enregistrer)",
-                                        shot.suggested_name
-                                    );
-                                }
-                            }
-                            self.panels.last_capture =
-                                Some((shot.suggested_name, shot.data));
-                        }
-                        Err(e) => {
+                    self.panels.download_bytes = None;
+                    self.panels.live_running = false;
+                    let kb = data.len() / 1024;
+                    if let Some(frame) = preview {
+                        if let Err(e) =
+                            self.panels
+                                .capture_view
+                                .update_from_rgba(ctx, "capture", &frame)
+                        {
                             self.error = Some(e);
-                            self.status = "Capture échouée.".into();
+                        } else {
+                            self.error = error;
                         }
+                        self.status = format!("Capture OK — {name} ({kb} Ko)");
+                    } else {
+                        self.panels.capture_view.clear();
+                        self.error = error;
+                        self.status = format!(
+                            "Capture OK — {name} ({kb} Ko, pas de vignette — Enregistrer)"
+                        );
                     }
+                    self.panels.last_capture = Some((name, data));
+                }
+                UiMsg::CaptureFailed(e) => {
+                    self.panels.shoot_busy = false;
+                    self.panels.download_bytes = None;
+                    self.error = Some(e);
+                    self.status = "Capture échouée.".into();
+                }
+                UiMsg::DownloadProgress { received } => {
+                    self.panels.download_bytes = Some(received);
+                    self.status = format!("Téléchargement… {} Ko", received / 1024);
                 }
                 UiMsg::LiveStarted(result) => match result {
                     Ok(()) => {
+                        self.panels.live_running = true;
                         self.status = "Live view démarré.".into();
                         self.error = None;
                     }
                     Err(e) => {
-                        self.panels.live_running.store(false, std::sync::atomic::Ordering::SeqCst);
+                        self.panels.live_running = false;
                         self.error = Some(e);
                         self.status = "Impossible de démarrer le live view.".into();
                     }
                 },
                 UiMsg::LiveStopped(result) => {
+                    self.panels.live_running = false;
                     if let Err(e) = result {
                         self.error = Some(e);
                     }
                     self.status = "Live view arrêté.".into();
                 }
-                UiMsg::LiveFrame(jpeg) => {
-                    match self.panels.live_view.update_from_jpeg(ctx, "liveview", &jpeg) {
-                        Ok(()) => {
-                            // A good frame clears transient EVF "not ready" banners.
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                        }
-                    }
+                UiMsg::LivePaused => {
+                    self.panels.live_running = false;
                 }
                 UiMsg::LiveError(e) => {
-                    // Soft live-view skips (Canon 0xA102 NotReady) stay out of the red bar.
                     let soft = e.contains("not ready")
                         || e.contains("frame skipped")
                         || e.contains("CanonNotReady")
@@ -267,6 +255,9 @@ impl DubDslrApp {
                 }
             }
         }
+        if got {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -287,21 +278,14 @@ impl eframe::App for DubDslrApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             match &self.screen {
                 Screen::Connect => {
-                    self.connect.show(ui, &self.bridge, ctx);
+                    self.connect.show(ui, &self.bridge);
                 }
-                Screen::Control {
-                    camera,
-                    backend,
-                    target,
-                } => {
-                    let camera = camera.clone();
+                Screen::Control { backend, target } => {
                     let backend = backend.clone();
                     let target = target.clone();
                     let want_disconnect = self.panels.show_chrome(
                         ui,
                         &self.bridge,
-                        ctx,
-                        &camera,
                         &backend,
                         &target,
                         self.disconnecting,
@@ -309,47 +293,33 @@ impl eframe::App for DubDslrApp {
                     if want_disconnect {
                         self.disconnecting = true;
                         self.status = "Déconnexion…".into();
-                        self.bridge.disconnect(ctx, camera.clone());
+                        self.bridge.disconnect();
                     }
-                    self.panels.show_tab(
-                        ui,
-                        &self.bridge,
-                        ctx,
-                        &camera,
-                        self.connect.backend,
-                        &self.connect.client_name,
-                    );
+                    self.panels
+                        .show_tab(ui, &self.bridge, &self.connect.client_name);
                 }
             }
         });
 
-        // Keep painting while live view or background jobs run.
         if self.connect.discovering
             || self.connect.connecting
             || self.disconnecting
-            || self.panels.live_running.load(std::sync::atomic::Ordering::SeqCst)
+            || self.panels.live_running
             || self.panels.props_busy
             || self.panels.shoot_busy
         {
             ctx.request_repaint();
+        } else {
+            // Idle: still poll workers a few times per second.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.bridge
-            .stop_liveview_flag(&self.panels.live_running);
-        if let Screen::Control { camera, .. } = &self.screen {
-            let cam = camera.clone();
-            let handle = self.bridge.rt.clone();
-            let _ = std::thread::spawn(move || {
-                handle.block_on(async move {
-                    let mut guard = cam.lock().await;
-                    let _ = guard.stop_liveview().await;
-                    let _ = guard.disconnect().await;
-                });
-            })
-            .join();
-        }
+        self.process.shutdown();
+        self.bridge.stop_liveview(false);
+        self.bridge.disconnect();
+        self.bridge.shutdown();
     }
 }
 
@@ -386,5 +356,7 @@ pub fn run(backend: BackendKind, client_name: String) -> Result<()> {
         Box::new(move |cc| Ok(Box::new(DubDslrApp::new(cc, backend, client_name)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe: {e}"))
-    .context("lancement UI")
+    .context("lancement UI")?;
+
+    Ok(())
 }

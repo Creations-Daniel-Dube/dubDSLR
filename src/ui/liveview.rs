@@ -1,5 +1,7 @@
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
+use super::messages::RgbaFrame;
+
 /// Holds the latest live-view (or capture preview) texture.
 #[derive(Default)]
 pub struct JpegView {
@@ -10,20 +12,28 @@ pub struct JpegView {
 }
 
 impl JpegView {
-    pub fn update_from_jpeg(&mut self, ctx: &egui::Context, id: &str, jpeg: &[u8]) -> Result<(), String> {
-        let img = image::load_from_memory(jpeg).map_err(|e| format!("décodage JPEG: {e}"))?;
-        let rgba = img.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    pub fn update_from_rgba(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        frame: &RgbaFrame,
+    ) -> Result<(), String> {
+        if frame.pixels.len() != frame.width.saturating_mul(frame.height).saturating_mul(4) {
+            return Err("buffer RGBA invalide".into());
+        }
+        let color = ColorImage::from_rgba_unmultiplied(
+            [frame.width, frame.height],
+            frame.pixels.as_ref(),
+        );
         match &mut self.texture {
             Some(tex) => tex.set(color, TextureOptions::LINEAR),
             None => {
                 self.texture = Some(ctx.load_texture(id, color, TextureOptions::LINEAR));
             }
         }
-        self.last_bytes = jpeg.len();
-        self.width = size[0];
-        self.height = size[1];
+        self.last_bytes = frame.source_bytes;
+        self.width = frame.width;
+        self.height = frame.height;
         Ok(())
     }
 

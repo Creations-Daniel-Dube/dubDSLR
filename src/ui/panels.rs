@@ -1,14 +1,9 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-use dubdslr::camera::{Camera, PropKind};
+use dubdslr::camera::PropKind;
 use egui::RichText;
-use tokio::sync::Mutex;
 
 use super::liveview::JpegView;
 use super::session::{IdentityInfo, JobBridge};
 use super::theme::{ACCENT, MUTED, OK};
-use dubdslr::manager::BackendKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -36,9 +31,7 @@ pub struct ControlPanels {
     pub shutter: String,
     pub props_busy: bool,
     pub shoot_busy: bool,
-    pub live_running: Arc<AtomicBool>,
-    /// When true, stopping the poller leaves camera EVF on (for still capture).
-    pub live_keep_evf: Arc<AtomicBool>,
+    pub live_running: bool,
     pub live_interval_ms: u64,
     pub live_view: JpegView,
     pub capture_view: JpegView,
@@ -46,6 +39,7 @@ pub struct ControlPanels {
     pub identity: Option<IdentityInfo>,
     pub identity_name_edit: String,
     pub identity_busy: bool,
+    pub download_bytes: Option<usize>,
 }
 
 impl ControlPanels {
@@ -57,8 +51,7 @@ impl ControlPanels {
             shutter: String::new(),
             props_busy: false,
             shoot_busy: false,
-            live_running: Arc::new(AtomicBool::new(false)),
-            live_keep_evf: Arc::new(AtomicBool::new(false)),
+            live_running: false,
             live_interval_ms: 200,
             live_view: JpegView::default(),
             capture_view: JpegView::default(),
@@ -66,25 +59,25 @@ impl ControlPanels {
             identity: None,
             identity_name_edit: String::new(),
             identity_busy: false,
+            download_bytes: None,
         }
     }
 
     pub fn on_disconnect(&mut self, bridge: &JobBridge) {
-        self.live_keep_evf.store(false, Ordering::SeqCst);
-        bridge.stop_liveview_flag(&self.live_running);
+        bridge.stop_liveview(false);
+        self.live_running = false;
         self.live_view.clear();
         self.capture_view.clear();
         self.last_capture = None;
         self.props_busy = false;
         self.shoot_busy = false;
+        self.download_bytes = None;
     }
 
     pub fn show_chrome(
         &mut self,
         ui: &mut egui::Ui,
         bridge: &JobBridge,
-        ctx: &egui::Context,
-        camera: &Arc<Mutex<Box<dyn Camera>>>,
         backend: &str,
         target: &str,
         disconnecting: bool,
@@ -100,8 +93,8 @@ impl ControlPanels {
                     .add_enabled(!disconnecting, egui::Button::new("Déconnecter"))
                     .clicked()
                 {
-                    self.live_keep_evf.store(false, Ordering::SeqCst);
-                    bridge.stop_liveview_flag(&self.live_running);
+                    bridge.stop_liveview(false);
+                    self.live_running = false;
                     want_disconnect = true;
                 }
                 if disconnecting {
@@ -117,18 +110,14 @@ impl ControlPanels {
                     .selectable_label(selected, RichText::new(tab.label()).size(15.0))
                     .clicked()
                 {
-                    if self.tab == Tab::LiveView && tab != Tab::LiveView {
-                        // Keep liveview running across tabs unless user stops it —
-                        // no auto-stop on tab change for better UX while shooting.
-                    }
                     self.tab = tab;
                     if tab == Tab::Exposure && !self.props_busy {
                         self.props_busy = true;
-                        bridge.refresh_props(ctx, camera.clone());
+                        bridge.refresh_props();
                     }
                     if tab == Tab::Identity && self.identity.is_none() && !self.identity_busy {
                         self.identity_busy = true;
-                        bridge.load_identity(ctx, self.identity_name_edit.clone());
+                        bridge.load_identity(self.identity_name_edit.clone());
                     }
                 }
             }
@@ -141,45 +130,27 @@ impl ControlPanels {
         &mut self,
         ui: &mut egui::Ui,
         bridge: &JobBridge,
-        ctx: &egui::Context,
-        camera: &Arc<Mutex<Box<dyn Camera>>>,
-        connect_backend: BackendKind,
         connect_name: &str,
     ) {
         match self.tab {
-            Tab::LiveView => self.show_liveview(ui, bridge, ctx, camera),
-            Tab::Exposure => self.show_exposure(ui, bridge, ctx, camera),
-            Tab::Capture => self.show_capture(ui, bridge, ctx, camera),
-            Tab::Identity => self.show_identity(ui, bridge, ctx, connect_backend, connect_name),
+            Tab::LiveView => self.show_liveview(ui, bridge),
+            Tab::Exposure => self.show_exposure(ui, bridge),
+            Tab::Capture => self.show_capture(ui, bridge),
+            Tab::Identity => self.show_identity(ui, bridge, connect_name),
         }
     }
 
-    fn show_liveview(
-        &mut self,
-        ui: &mut egui::Ui,
-        bridge: &JobBridge,
-        ctx: &egui::Context,
-        camera: &Arc<Mutex<Box<dyn Camera>>>,
-    ) {
-        let running = self.live_running.load(Ordering::SeqCst);
+    fn show_liveview(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         ui.horizontal(|ui| {
-            if !running {
+            if !self.live_running {
                 if ui
                     .add(egui::Button::new("Démarrer").fill(OK))
                     .clicked()
                 {
-                    self.live_keep_evf.store(false, Ordering::SeqCst);
-                    bridge.start_liveview(
-                        ctx,
-                        camera.clone(),
-                        self.live_running.clone(),
-                        self.live_keep_evf.clone(),
-                        self.live_interval_ms,
-                    );
+                    bridge.start_liveview(self.live_interval_ms);
                 }
             } else if ui.button("Arrêter").clicked() {
-                self.live_keep_evf.store(false, Ordering::SeqCst);
-                bridge.stop_liveview_flag(&self.live_running);
+                bridge.stop_liveview(false);
             }
             ui.label("Intervalle");
             ui.add(
@@ -188,7 +159,7 @@ impl ControlPanels {
                     .suffix(" ms")
                     .speed(5.0),
             );
-            if running {
+            if self.live_running {
                 ui.spinner();
                 ui.label(RichText::new("Live").color(OK));
             }
@@ -214,20 +185,14 @@ impl ControlPanels {
             });
     }
 
-    fn show_exposure(
-        &mut self,
-        ui: &mut egui::Ui,
-        bridge: &JobBridge,
-        ctx: &egui::Context,
-        camera: &Arc<Mutex<Box<dyn Camera>>>,
-    ) {
+    fn show_exposure(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!self.props_busy, egui::Button::new("Rafraîchir"))
                 .clicked()
             {
                 self.props_busy = true;
-                bridge.refresh_props(ctx, camera.clone());
+                bridge.refresh_props();
             }
             if self.props_busy {
                 ui.spinner();
@@ -261,7 +226,7 @@ impl ControlPanels {
 
         if let Some((kind, value)) = apply {
             self.props_busy = true;
-            bridge.set_prop(ctx, camera.clone(), kind, value);
+            bridge.set_prop(kind, value);
         }
 
         ui.add_space(8.0);
@@ -272,13 +237,7 @@ impl ControlPanels {
         );
     }
 
-    fn show_capture(
-        &mut self,
-        ui: &mut egui::Ui,
-        bridge: &JobBridge,
-        ctx: &egui::Context,
-        camera: &Arc<Mutex<Box<dyn Camera>>>,
-    ) {
+    fn show_capture(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -287,18 +246,18 @@ impl ControlPanels {
                 )
                 .clicked()
             {
-                // Pause EVF *polling* but keep the camera in live view for the shot.
-                if self.live_running.load(Ordering::SeqCst) {
-                    self.live_keep_evf.store(true, Ordering::SeqCst);
-                    bridge.stop_liveview_flag(&self.live_running);
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                }
                 self.shoot_busy = true;
-                bridge.capture(ctx, camera.clone());
+                self.download_bytes = None;
+                // Capture command pauses live poller with keep_evf on the comm worker.
+                bridge.capture();
             }
             if self.shoot_busy {
                 ui.spinner();
-                ui.label("Capture…");
+                if let Some(n) = self.download_bytes {
+                    ui.label(format!("Téléchargement… {} Ko", n / 1024));
+                } else {
+                    ui.label("Capture…");
+                }
             }
             if let Some((name, data)) = &self.last_capture {
                 ui.label(
@@ -307,18 +266,24 @@ impl ControlPanels {
                 if ui.button("Enregistrer…").clicked() {
                     let suggested = name.clone();
                     let bytes = data.clone();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name(&suggested)
-                        .add_filter("JPEG", &["jpg", "jpeg"])
-                        .save_file()
-                    {
-                        if let Err(e) = std::fs::write(&path, &bytes) {
-                            // surfaced via status in app if needed; keep silent here
-                            tracing::error!(error = %e, "save capture");
-                        } else {
-                            tracing::info!(path = %path.display(), "saved capture");
-                        }
-                    }
+                    // File dialog + disk write off the UI thread.
+                    std::thread::Builder::new()
+                        .name("dubdslr-save".into())
+                        .spawn(move || {
+                            let mut dlg = rfd::FileDialog::new().set_file_name(&suggested);
+                            if suggested.to_ascii_lowercase().ends_with(".cr2") {
+                                dlg = dlg.add_filter("Canon RAW", &["cr2"]);
+                            }
+                            dlg = dlg.add_filter("JPEG", &["jpg", "jpeg"]);
+                            if let Some(path) = dlg.save_file() {
+                                if let Err(e) = std::fs::write(&path, &bytes) {
+                                    tracing::error!(error = %e, "save capture");
+                                } else {
+                                    tracing::info!(path = %path.display(), "saved capture");
+                                }
+                            }
+                        })
+                        .ok();
                 }
             }
         });
@@ -331,14 +296,7 @@ impl ControlPanels {
             });
     }
 
-    fn show_identity(
-        &mut self,
-        ui: &mut egui::Ui,
-        bridge: &JobBridge,
-        ctx: &egui::Context,
-        _connect_backend: BackendKind,
-        default_name: &str,
-    ) {
+    fn show_identity(&mut self, ui: &mut egui::Ui, bridge: &JobBridge, default_name: &str) {
         if self.identity.is_none() && !self.identity_busy {
             self.identity_busy = true;
             let name = if self.identity_name_edit.is_empty() {
@@ -346,7 +304,7 @@ impl ControlPanels {
             } else {
                 self.identity_name_edit.clone()
             };
-            bridge.load_identity(ctx, name);
+            bridge.load_identity(name);
         }
 
         ui.label(
@@ -388,20 +346,11 @@ impl ControlPanels {
                 .add_enabled(!self.identity_busy, egui::Button::new("Enregistrer le nom"))
                 .clicked()
             {
-                if let Some(info) = &self.identity {
-                    self.identity_busy = true;
-                    bridge.save_identity_name(
-                        ctx,
-                        info.guid_hex.clone(),
-                        self.identity_name_edit.clone(),
-                    );
-                }
+                self.identity_busy = true;
+                bridge.save_identity_name(self.identity_name_edit.clone());
             }
             if ui
-                .add_enabled(
-                    !self.identity_busy,
-                    egui::Button::new("Régénérer le GUID"),
-                )
+                .add_enabled(!self.identity_busy, egui::Button::new("Régénérer le GUID"))
                 .clicked()
             {
                 self.identity_busy = true;
@@ -410,8 +359,9 @@ impl ControlPanels {
                 } else {
                     self.identity_name_edit.clone()
                 };
-                bridge.regenerate_identity(ctx, name);
+                bridge.regenerate_identity(name);
             }
         });
+
     }
 }

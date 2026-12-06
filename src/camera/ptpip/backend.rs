@@ -116,14 +116,27 @@ impl PtpIpBackend {
         }
     }
 
-    async fn wait_object_added(&mut self, attempts: usize) -> Result<u32> {
+    async fn wait_object_added(&mut self, attempts: usize) -> Result<(u32, Option<u16>)> {
+        // Collect candidates briefly so JPEG+RAW pairs can prefer the JPEG.
+        let mut candidates: Vec<(u32, Option<u16>)> = Vec::new();
+        let mut found_at: Option<usize> = None;
         for i in 0..attempts {
             match self.poll_events().await {
                 Ok(events) => {
                     for ev in &events {
-                        if let EosEvent::ObjectAdded { handle } = *ev {
-                            tracing::info!(handle, attempt = i, "object ready for transfer");
-                            return Ok(handle);
+                        if let EosEvent::ObjectAdded { handle, format } = *ev {
+                            tracing::info!(
+                                handle,
+                                format = format.map(|f| format!("0x{f:04x}")),
+                                attempt = i,
+                                "object ready for transfer"
+                            );
+                            if !candidates.iter().any(|(h, _)| *h == handle) {
+                                candidates.push((handle, format));
+                            }
+                            if found_at.is_none() {
+                                found_at = Some(i);
+                            }
                         }
                         if let EosEvent::Other { code } = *ev {
                             tracing::debug!(
@@ -136,11 +149,29 @@ impl PtpIpBackend {
                 }
                 Err(e) => tracing::warn!(error = %e, attempt = i, "GetEvent during capture wait"),
             }
+            // After the first object, wait a bit more for a sibling JPEG.
+            if let Some(start) = found_at {
+                if i.saturating_sub(start) >= 8 {
+                    break;
+                }
+            }
             sleep(Duration::from_millis(120)).await;
         }
-        Err(Error::PtpIp(
-            "timed out waiting for ObjectAdded/RequestTransfer after capture".into(),
-        ))
+        if candidates.is_empty() {
+            return Err(Error::PtpIp(
+                "timed out waiting for ObjectAdded/RequestTransfer after capture".into(),
+            ));
+        }
+        // Prefer Exif/JPEG (0x3801) over CR2 (0xb103) when both appear.
+        if let Some(jpeg) = candidates
+            .iter()
+            .find(|(_, f)| *f == Some(0x3801))
+            .copied()
+        {
+            tracing::info!(handle = jpeg.0, "preferring JPEG object for download");
+            return Ok(jpeg);
+        }
+        Ok(candidates[0])
     }
 
     async fn set_device_prop_retry(&mut self, prop: u32, value: u32, tries: usize) -> Result<()> {
@@ -210,39 +241,109 @@ impl PtpIpBackend {
         Ok(())
     }
 
-    /// Download an object; Canon Wi-Fi wants Data Phase = No Data (same as GetEvent).
-    async fn download_object(&mut self, handle: u32) -> Result<Vec<u8>> {
-        let attempts: &[(u16, &[u32])] = &[
-            (PTP_OC_GET_OBJECT, &[handle]),
-            (EOS_OC_GET_OBJECT, &[handle]),
-            // GetPartialObject: handle, offset, max size
-            (EOS_OC_GET_PARTIAL_OBJECT, &[handle, 0, 0xFFFF_FFFF]),
-        ];
+    async fn get_partial(&mut self, handle: u32, offset: u32, max_size: u32) -> Result<Vec<u8>> {
+        self.session()?
+            .transaction(
+                EOS_OC_GET_PARTIAL_OBJECT,
+                super::framing::DATA_PHASE_NO,
+                &[handle, offset, max_size],
+                None,
+            )
+            .await
+            .map(|(_, d)| d)
+    }
+
+    /// Chunked download (Wi-Fi friendly) + early JPEG vignette from the first megabytes.
+    async fn download_object(&mut self, handle: u32) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        const CHUNK: u32 = 512 * 1024;
+        const PREVIEW_SCAN: u32 = 3 * 1024 * 1024;
+
+        // Fast path: try a full GetObject first only for small/unknown — CR2 on 6D is ~20MB+
+        // so we prefer partial chunks with progress.
+        let mut data = Vec::new();
+        let mut offset: u32 = 0;
+        let mut preview = None;
         let mut last_err = None;
+
+        loop {
+            let want = if offset == 0 {
+                PREVIEW_SCAN.min(CHUNK * 4)
+            } else {
+                CHUNK
+            };
+            match self.get_partial(handle, offset, want).await {
+                Ok(chunk) if chunk.is_empty() => break,
+                Ok(chunk) => {
+                    let n = chunk.len() as u32;
+                    data.extend_from_slice(&chunk);
+                    offset = offset.saturating_add(n);
+                    tracing::info!(
+                        handle,
+                        offset,
+                        chunk = n,
+                        total = data.len(),
+                        "download progress"
+                    );
+                    if preview.is_none() {
+                        preview = crate::preview::jpeg_vignette(&data);
+                        if preview.is_some() {
+                            tracing::info!(
+                                bytes = preview.as_ref().map(|p| p.len()),
+                                "vignette JPEG extracted during download"
+                            );
+                        }
+                    }
+                    // Short read ⇒ end of object.
+                    if n < want {
+                        break;
+                    }
+                    // Safety cap (60 MiB) — avoids infinite loops on weird firmware.
+                    if data.len() > 60 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if !data.is_empty() {
+            if preview.is_none() {
+                preview = crate::preview::jpeg_vignette(&data);
+            }
+            tracing::info!(handle, bytes = data.len(), "object downloaded (chunked)");
+            return Ok((data, preview));
+        }
+
+        // Fallback: single-shot GetObject / EOS GetObject
+        let attempts: &[(u16, Vec<u32>)] = &[
+            (PTP_OC_GET_OBJECT, vec![handle]),
+            (EOS_OC_GET_OBJECT, vec![handle]),
+            (
+                EOS_OC_GET_PARTIAL_OBJECT,
+                vec![handle, 0, 0xFFFF_FFFF],
+            ),
+        ];
         for (opcode, params) in attempts {
             match self
                 .session()?
                 .transaction(*opcode, super::framing::DATA_PHASE_NO, params, None)
                 .await
             {
-                Ok((_, data)) if !data.is_empty() => {
+                Ok((_, blob)) if !blob.is_empty() => {
+                    let preview = crate::preview::jpeg_vignette(&blob);
                     tracing::info!(
                         opcode = format!("0x{opcode:04x}"),
-                        bytes = data.len(),
+                        bytes = blob.len(),
                         handle,
                         "object downloaded"
                     );
-                    return Ok(data);
+                    return Ok((blob, preview));
                 }
-                Ok(_) => {
-                    last_err = Some(Error::PtpIp(format!(
-                        "opcode 0x{opcode:04x} returned empty object"
-                    )));
-                }
-                Err(e) => {
-                    tracing::debug!(opcode = format!("0x{opcode:04x}"), error = %e, "download attempt");
-                    last_err = Some(e);
-                }
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| Error::PtpIp("download failed".into())))
@@ -397,7 +498,7 @@ impl Camera for PtpIpBackend {
             .no_data_retry(EOS_OC_REMOTE_RELEASE_OFF, &[1], 3)
             .await;
 
-        let handle = match self.wait_object_added(100).await {
+        let (handle, format) = match self.wait_object_added(100).await {
             Ok(h) => h,
             Err(wait_err) => {
                 tracing::warn!(error = %wait_err, "no transfer event; trying EOS Capture opcode");
@@ -410,15 +511,23 @@ impl Camera for PtpIpBackend {
             }
         };
 
-        let data = self.download_object(handle).await?;
+        tracing::info!(
+            handle,
+            format = format.map(|f| format!("0x{f:04x}")),
+            "starting download (chunked; RAW can take 30–90s on Wi-Fi)"
+        );
+        let (data, preview_jpeg) = self.download_object(handle).await?;
         let _ = self
             .session()?
             .no_data(EOS_OC_TRANSFER_COMPLETE, &[handle])
             .await;
 
-        let suggested_name = if data.starts_with(&[0xFF, 0xD8]) {
+        let suggested_name = if data.starts_with(&[0xFF, 0xD8]) || format == Some(0x3801) {
             format!("IMG_{handle:08X}.JPG")
-        } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        } else if data.starts_with(b"II*\0")
+            || data.starts_with(b"MM\0*")
+            || format == Some(0xB103)
+        {
             format!("IMG_{handle:08X}.CR2")
         } else {
             format!("IMG_{handle:08X}.BIN")
@@ -427,6 +536,7 @@ impl Camera for PtpIpBackend {
         Ok(CaptureResult {
             data,
             suggested_name,
+            preview_jpeg,
         })
     }
 
@@ -529,7 +639,7 @@ impl Camera for PtpIpBackend {
 
 #[derive(Debug, Clone)]
 enum EosEvent {
-    ObjectAdded { handle: u32 },
+    ObjectAdded { handle: u32, format: Option<u16> },
     PropChanged { code: u32, value: u32 },
     Other { code: u32 },
 }
@@ -554,10 +664,15 @@ fn parse_eos_events(data: &[u8]) -> Vec<EosEvent> {
             | EOS_EVENT_REQUEST_TRANSFER_64
                 if seg_len >= 12 =>
             {
-                // Handle is at offset +8 within the record (after size+type).
+                // Handle at +8; ObjectFormat (u16) at +0x10 for ObjectAddedEx.
                 let handle = u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap());
+                let format = if seg_len >= 0x12 {
+                    Some(u16::from_le_bytes(data[i + 0x10..i + 0x12].try_into().unwrap()))
+                } else {
+                    None
+                };
                 if handle != 0 {
-                    out.push(EosEvent::ObjectAdded { handle });
+                    out.push(EosEvent::ObjectAdded { handle, format });
                 }
             }
             EOS_EVENT_PROP_CHANGED if seg_len >= 16 => {

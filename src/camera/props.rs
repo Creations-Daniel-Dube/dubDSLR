@@ -57,4 +57,6 @@ impl Default for CameraProps {
 pub struct CaptureResult {
     pub data: Vec<u8>,
     pub suggested_name: String,
+    /// Optional JPEG suitable for on-screen vignette (extracted early from RAW if needed).
+    pub preview_jpeg: Option<Vec<u8>>,
 }

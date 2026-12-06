@@ -192,9 +192,11 @@ impl CcapiBackend {
             .next()
             .unwrap_or("capture.jpg")
             .to_string();
+        let preview_jpeg = crate::preview::jpeg_vignette(&data);
         Ok(CaptureResult {
             data,
             suggested_name,
+            preview_jpeg,
         })
     }
 }
