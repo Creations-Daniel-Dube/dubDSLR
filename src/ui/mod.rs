@@ -145,7 +145,6 @@ impl DubDslrApp {
                     error,
                 } => {
                     self.panels.shoot_busy = false;
-                    self.panels.live_running = false;
                     let kb = preview_jpeg.len() / 1024;
                     if let Some(frame) = preview {
                         if let Err(e) =

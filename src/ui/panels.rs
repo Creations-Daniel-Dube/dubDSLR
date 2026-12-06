@@ -7,18 +7,14 @@ use super::theme::{ACCENT, MUTED, OK};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    LiveView,
-    Exposure,
-    Capture,
+    Shoot,
     Identity,
 }
 
 impl Tab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::LiveView => "Live view",
-            Self::Exposure => "Exposition",
-            Self::Capture => "Capture",
+            Self::Shoot => "Prise de vue",
             Self::Identity => "Identité",
         }
     }
@@ -45,7 +41,7 @@ pub struct ControlPanels {
 impl ControlPanels {
     pub fn new() -> Self {
         Self {
-            tab: Tab::LiveView,
+            tab: Tab::Shoot,
             iso: String::new(),
             aperture: String::new(),
             shutter: String::new(),
@@ -102,14 +98,14 @@ impl ControlPanels {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            for tab in [Tab::LiveView, Tab::Exposure, Tab::Capture, Tab::Identity] {
+            for tab in [Tab::Shoot, Tab::Identity] {
                 let selected = self.tab == tab;
                 if ui
                     .selectable_label(selected, RichText::new(tab.label()).size(15.0))
                     .clicked()
                 {
                     self.tab = tab;
-                    if tab == Tab::Exposure && !self.props_busy {
+                    if tab == Tab::Shoot && !self.props_busy {
                         self.props_busy = true;
                         bridge.refresh_props();
                     }
@@ -131,79 +127,96 @@ impl ControlPanels {
         connect_name: &str,
     ) {
         match self.tab {
-            Tab::LiveView => self.show_liveview(ui, bridge),
-            Tab::Exposure => self.show_exposure(ui, bridge),
-            Tab::Capture => self.show_capture(ui, bridge),
+            Tab::Shoot => self.show_shoot(ui, bridge),
             Tab::Identity => self.show_identity(ui, bridge, connect_name),
         }
     }
 
-    fn show_liveview(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
-        ui.horizontal(|ui| {
-            if !self.live_running {
-                if ui
-                    .add(egui::Button::new("Démarrer").fill(OK))
-                    .clicked()
-                {
-                    bridge.start_liveview(self.live_interval_ms);
-                }
-            } else if ui.button("Arrêter").clicked() {
-                bridge.stop_liveview(false);
-            }
-            ui.label("Intervalle");
-            ui.add(
-                egui::DragValue::new(&mut self.live_interval_ms)
-                    .range(50..=1000)
-                    .suffix(" ms")
-                    .speed(5.0),
-            );
-            if self.live_running {
-                ui.spinner();
-                ui.label(RichText::new("Live").color(OK));
-            }
-            if self.live_view.width > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "{}×{}  ·  {} Ko",
-                        self.live_view.width,
-                        self.live_view.height,
-                        self.live_view.last_bytes / 1024
-                    ))
-                    .color(MUTED)
-                    .small(),
-                );
-            }
-        });
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                let h = (ui.available_height() - 8.0).max(200.0);
-                self.live_view.show(ui, h);
+    fn show_shoot(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
+        // Right column stays on-screen: exposure + shutter. Preview fills the rest.
+        egui::SidePanel::right("shoot_side")
+            .exact_width(288.0)
+            .resizable(false)
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                self.show_shoot_side(ui, bridge);
             });
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                if !self.live_running {
+                    if ui
+                        .add(egui::Button::new("Démarrer le live").fill(OK))
+                        .clicked()
+                    {
+                        bridge.start_liveview(self.live_interval_ms);
+                    }
+                } else if ui.button("Arrêter le live").clicked() {
+                    bridge.stop_liveview(false);
+                }
+                ui.label("Intervalle");
+                ui.add(
+                    egui::DragValue::new(&mut self.live_interval_ms)
+                        .range(50..=1000)
+                        .suffix(" ms")
+                        .speed(5.0),
+                );
+                if self.live_running {
+                    ui.spinner();
+                    ui.label(RichText::new("Live").color(OK));
+                }
+                if self.live_view.width > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}×{}  ·  {} Ko",
+                            self.live_view.width,
+                            self.live_view.height,
+                            self.live_view.last_bytes / 1024
+                        ))
+                        .color(MUTED)
+                        .small(),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    let h = (ui.available_height() - 8.0).max(180.0);
+                    if self.live_running || self.capture_view.texture.is_none() {
+                        self.live_view.show(ui, h);
+                    } else {
+                        self.capture_view.show(ui, h);
+                    }
+                });
+        });
     }
 
-    fn show_exposure(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
+    fn show_shoot_side(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.props_busy, egui::Button::new("Rafraîchir"))
-                .clicked()
-            {
-                self.props_busy = true;
-                bridge.refresh_props();
-            }
-            if self.props_busy {
-                ui.spinner();
-            }
+            ui.label(RichText::new("Exposition").strong().size(15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.props_busy, egui::Button::new("Rafraîchir"))
+                    .clicked()
+                {
+                    self.props_busy = true;
+                    bridge.refresh_props();
+                }
+                if self.props_busy {
+                    ui.spinner();
+                }
+            });
         });
-        ui.add_space(12.0);
+        ui.add_space(8.0);
 
         let busy = self.props_busy;
         let mut apply: Option<(PropKind, String)> = None;
 
         egui::Grid::new("exposure_grid")
             .num_columns(3)
-            .spacing([12.0, 10.0])
+            .spacing([8.0, 8.0])
             .show(ui, |ui| {
                 for (label, value, kind) in [
                     ("ISO", &mut self.iso, PropKind::Iso),
@@ -211,9 +224,9 @@ impl ControlPanels {
                     ("Vitesse", &mut self.shutter, PropKind::Shutter),
                 ] {
                     ui.label(RichText::new(label).strong());
-                    ui.add(egui::TextEdit::singleline(value).desired_width(140.0));
+                    ui.add(egui::TextEdit::singleline(value).desired_width(108.0));
                     if ui
-                        .add_enabled(!busy && !value.is_empty(), egui::Button::new("Appliquer"))
+                        .add_enabled(!busy && !value.is_empty(), egui::Button::new("OK"))
                         .clicked()
                     {
                         apply = Some((kind, value.clone()));
@@ -227,64 +240,69 @@ impl ControlPanels {
             bridge.set_prop(kind, value);
         }
 
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         ui.label(
-            RichText::new("Exemples : 400  ·  f/5.6  ·  1/125  (ou auto / bulb selon le backend)")
+            RichText::new("Ex. : 400  ·  f/5.6  ·  1/125")
                 .color(MUTED)
                 .small(),
         );
-    }
 
-    fn show_capture(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.shoot_busy,
-                    egui::Button::new(RichText::new("Déclencher").strong()).fill(ACCENT),
-                )
-                .clicked()
-            {
-                self.shoot_busy = true;
-                bridge.capture();
-            }
-            if self.shoot_busy {
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.label(RichText::new("Capture").strong().size(15.0));
+        ui.add_space(8.0);
+
+        let trigger = egui::Button::new(RichText::new("Déclencher").strong().size(18.0))
+            .fill(ACCENT)
+            .min_size(egui::vec2(ui.available_width(), 44.0));
+        if ui.add_enabled(!self.shoot_busy, trigger).clicked() {
+            self.shoot_busy = true;
+            bridge.capture();
+        }
+
+        if self.shoot_busy {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Capture (aperçu)…");
-            }
-            if let Some((name, data)) = &self.last_preview {
-                ui.label(
-                    RichText::new(format!("Aperçu {name}  ·  {} Ko", data.len() / 1024))
-                        .color(MUTED),
-                );
-                if ui.button("Enregistrer aperçu…").clicked() {
-                    let suggested = name.clone();
-                    let bytes = data.clone();
-                    std::thread::Builder::new()
-                        .name("dubdslr-save".into())
-                        .spawn(move || {
-                            let _ = dubdslr::save_dialog(&suggested, &bytes);
-                        })
-                        .ok();
-                }
-            }
-        });
+            });
+        }
 
-        ui.add_space(4.0);
+        if let Some((name, data)) = &self.last_preview {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("{name}  ·  {} Ko", data.len() / 1024))
+                    .color(MUTED)
+                    .small(),
+            );
+            if ui
+                .add(egui::Button::new("Enregistrer aperçu…").min_size(egui::vec2(
+                    ui.available_width(),
+                    28.0,
+                )))
+                .clicked()
+            {
+                let suggested = name.clone();
+                let bytes = data.clone();
+                std::thread::Builder::new()
+                    .name("dubdslr-save".into())
+                    .spawn(move || {
+                        let _ = dubdslr::save_dialog(&suggested, &bytes);
+                    })
+                    .ok();
+            }
+        }
+
+        ui.add_space(12.0);
         ui.label(
             RichText::new(
-                "L'aperçu JPEG s'affiche ici. Les fichiers complets restent sur la carte SD - retirez-la pour les copier sur l'ordinateur.",
+                "Aperçu JPEG à l'écran. Les fichiers complets restent sur la carte SD.",
             )
             .color(MUTED)
             .small(),
         );
-
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                let h = (ui.available_height() - 8.0).max(200.0);
-                self.capture_view.show(ui, h);
-            });
     }
 
     fn show_identity(&mut self, ui: &mut egui::Ui, bridge: &JobBridge, default_name: &str) {
@@ -353,6 +371,5 @@ impl ControlPanels {
                 bridge.regenerate_identity(name);
             }
         });
-
     }
 }

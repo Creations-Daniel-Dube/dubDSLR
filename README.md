@@ -43,7 +43,7 @@ dubDSLR
 cargo run --release
 ```
 
-Au lancement : recherche SSDP automatique, sélection d’une caméra (ou IP manuelle), connexion, puis onglets **Live view**, **Exposition**, **Capture** et **Identité**. Les sous-commandes CLI restent disponibles.
+Au lancement : recherche SSDP automatique, sélection d’une caméra (ou IP manuelle), connexion, puis onglets **Prise de vue** (live + exposition + déclenchement) et **Identité**. Les sous-commandes CLI restent disponibles.
 
 ## CLI
 
