@@ -1,4 +1,4 @@
-use dubdslr::camera::PropKind;
+use dubdslr::camera::{prop_choices, step_prop_value, PropKind};
 use egui::RichText;
 
 use super::liveview::JpegView;
@@ -211,41 +211,23 @@ impl ControlPanels {
         });
         ui.add_space(8.0);
 
-        let busy = self.props_busy;
         let mut apply: Option<(PropKind, String)> = None;
-
-        egui::Grid::new("exposure_grid")
-            .num_columns(3)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for (label, value, kind) in [
-                    ("ISO", &mut self.iso, PropKind::Iso),
-                    ("Ouverture", &mut self.aperture, PropKind::Aperture),
-                    ("Vitesse", &mut self.shutter, PropKind::Shutter),
-                ] {
-                    ui.label(RichText::new(label).strong());
-                    ui.add(egui::TextEdit::singleline(value).desired_width(108.0));
-                    if ui
-                        .add_enabled(!busy && !value.is_empty(), egui::Button::new("OK"))
-                        .clicked()
-                    {
-                        apply = Some((kind, value.clone()));
-                    }
-                    ui.end_row();
-                }
-            });
+        apply = self
+            .prop_picker(ui, "ISO", PropKind::Iso)
+            .or(apply);
+        ui.add_space(6.0);
+        apply = self
+            .prop_picker(ui, "Ouverture", PropKind::Aperture)
+            .or(apply);
+        ui.add_space(6.0);
+        apply = self
+            .prop_picker(ui, "Vitesse", PropKind::Shutter)
+            .or(apply);
 
         if let Some((kind, value)) = apply {
             self.props_busy = true;
             bridge.set_prop(kind, value);
         }
-
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Ex. : 400  ·  f/5.6  ·  1/125")
-                .color(MUTED)
-                .small(),
-        );
 
         ui.add_space(16.0);
         ui.separator();
@@ -303,6 +285,88 @@ impl ControlPanels {
             .color(MUTED)
             .small(),
         );
+    }
+
+    /// Combo + ◀▶ steppers; returns a value to apply when the user changes it.
+    fn prop_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        kind: PropKind,
+    ) -> Option<(PropKind, String)> {
+        let choices = prop_choices(kind);
+        let current = match kind {
+            PropKind::Iso => self.iso.clone(),
+            PropKind::Aperture => self.aperture.clone(),
+            PropKind::Shutter => self.shutter.clone(),
+        };
+        let display = if current.is_empty() {
+            "—".to_string()
+        } else {
+            current.clone()
+        };
+        let busy = self.props_busy;
+        let mut picked: Option<String> = None;
+
+        ui.label(RichText::new(label).strong());
+        ui.horizontal(|ui| {
+            let step_w = 28.0;
+            if ui
+                .add_enabled(!busy, egui::Button::new("◀").min_size(egui::vec2(step_w, 28.0)))
+                .clicked()
+            {
+                if let Some(v) = step_prop_value(kind, &current, -1) {
+                    picked = Some(v.to_string());
+                }
+            }
+
+            let combo_w = (ui.available_width() - step_w - 8.0).max(96.0);
+            ui.add_enabled_ui(!busy, |ui| {
+                egui::ComboBox::from_id_salt(format!("prop_{}", kind.as_str()))
+                    .selected_text(RichText::new(&display).strong())
+                    .width(combo_w)
+                    .height(28.0)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(combo_w);
+                        let mut seen_current = false;
+                        for &opt in choices {
+                            let selected = current.eq_ignore_ascii_case(opt);
+                            if selected {
+                                seen_current = true;
+                            }
+                            if ui.selectable_label(selected, opt).clicked() {
+                                picked = Some(opt.to_string());
+                            }
+                        }
+                        if !current.is_empty() && !seen_current {
+                            ui.separator();
+                            let _ = ui.selectable_label(true, &current);
+                        }
+                    });
+            });
+
+            if ui
+                .add_enabled(!busy, egui::Button::new("▶").min_size(egui::vec2(step_w, 28.0)))
+                .clicked()
+            {
+                if let Some(v) = step_prop_value(kind, &current, 1) {
+                    picked = Some(v.to_string());
+                }
+            }
+        });
+
+        let Some(value) = picked else {
+            return None;
+        };
+        if value.eq_ignore_ascii_case(&current) {
+            return None;
+        }
+        match kind {
+            PropKind::Iso => self.iso = value.clone(),
+            PropKind::Aperture => self.aperture = value.clone(),
+            PropKind::Shutter => self.shutter = value.clone(),
+        }
+        Some((kind, value))
     }
 
     fn show_identity(&mut self, ui: &mut egui::Ui, bridge: &JobBridge, default_name: &str) {

@@ -6,7 +6,9 @@ pub mod manager;
 pub mod paths;
 pub mod preview;
 
-pub use camera::{Camera, CameraProps, CaptureResult, ObjectKind, PropKind};
+pub use camera::{
+    prop_choices, step_prop_value, Camera, CameraProps, CaptureResult, ObjectKind, PropKind,
+};
 pub use error::{Error, Result};
 pub use identity::Identity;
 pub use manager::{open_camera, BackendKind};

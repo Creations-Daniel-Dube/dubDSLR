@@ -5,6 +5,7 @@ pub mod ptpip;
 use async_trait::async_trait;
 
 pub use props::{CameraProps, CaptureResult, ObjectKind, PropKind};
+pub use ptpip::values::{prop_choices, step_prop_value};
 
 use crate::error::Result;
 
