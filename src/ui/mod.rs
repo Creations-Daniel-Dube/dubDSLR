@@ -163,7 +163,6 @@ impl DubDslrApp {
                     self.status = format!(
                         "Aperçu OK - {name} ({kb} Ko) - fichiers complets sur la carte SD"
                     );
-                    self.panels.last_preview = Some((name, preview_jpeg));
                 }
                 UiMsg::CaptureFailed(e) => {
                     self.panels.shoot_busy = false;

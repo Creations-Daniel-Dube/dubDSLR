@@ -1,6 +1,6 @@
 [package]
 name = "dubdslr"
-version = "0.1.25"
+version = "0.1.50"
 edition = "2024"
 description = "Canon EOS Wi-Fi remote control (PTP/IP + CCAPI)"
 license = "MIT"

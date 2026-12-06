@@ -31,8 +31,6 @@ pub struct ControlPanels {
     pub live_interval_ms: u64,
     pub live_view: JpegView,
     pub capture_view: JpegView,
-    /// Last JPEG preview (for Enregistrer aperçu).
-    pub last_preview: Option<(String, Vec<u8>)>,
     pub identity: Option<IdentityInfo>,
     pub identity_name_edit: String,
     pub identity_busy: bool,
@@ -51,7 +49,6 @@ impl ControlPanels {
             live_interval_ms: 200,
             live_view: JpegView::default(),
             capture_view: JpegView::default(),
-            last_preview: None,
             identity: None,
             identity_name_edit: String::new(),
             identity_busy: false,
@@ -63,7 +60,6 @@ impl ControlPanels {
         self.live_running = false;
         self.live_view.clear();
         self.capture_view.clear();
-        self.last_preview = None;
         self.props_busy = false;
         self.shoot_busy = false;
     }
@@ -133,63 +129,79 @@ impl ControlPanels {
     }
 
     fn show_shoot(&mut self, ui: &mut egui::Ui, bridge: &JobBridge) {
-        // Right column stays on-screen: exposure + shutter. Preview fills the rest.
-        egui::SidePanel::right("shoot_side")
-            .exact_width(320.0)
-            .resizable(false)
-            .show_separator_line(true)
-            .show_inside(ui, |ui| {
-                self.show_shoot_side(ui, bridge);
-            });
+        const SIDE_W: f32 = 300.0;
+        const GAP: f32 = 12.0;
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let left_w = (total_w - SIDE_W - GAP).max(240.0);
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                if !self.live_running {
-                    if ui
-                        .add(egui::Button::new("Démarrer le live").fill(OK))
-                        .clicked()
-                    {
-                        bridge.start_liveview(self.live_interval_ms);
-                    }
-                } else if ui.button("Arrêter le live").clicked() {
-                    bridge.stop_liveview(false);
-                }
-                ui.label("Intervalle");
-                ui.add(
-                    egui::DragValue::new(&mut self.live_interval_ms)
-                        .range(50..=1000)
-                        .suffix(" ms")
-                        .speed(5.0),
-                );
-                if self.live_running {
-                    ui.spinner();
-                    ui.label(RichText::new("Live").color(OK));
-                }
-                if self.live_view.width > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}×{}  ·  {} Ko",
-                            self.live_view.width,
-                            self.live_view.height,
-                            self.live_view.last_bytes / 1024
-                        ))
-                        .color(MUTED)
-                        .small(),
-                    );
-                }
-            });
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    ui.horizontal(|ui| {
+                        if !self.live_running {
+                            if ui
+                                .add(egui::Button::new("Démarrer le live").fill(OK))
+                                .clicked()
+                            {
+                                bridge.start_liveview(self.live_interval_ms);
+                            }
+                        } else if ui.button("Arrêter le live").clicked() {
+                            bridge.stop_liveview(false);
+                        }
+                        ui.label("Intervalle");
+                        ui.add(
+                            egui::DragValue::new(&mut self.live_interval_ms)
+                                .range(50..=1000)
+                                .suffix(" ms")
+                                .speed(5.0),
+                        );
+                        if self.live_running {
+                            ui.spinner();
+                            ui.label(RichText::new("Live").color(OK));
+                        }
+                        if self.live_view.width > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{}  ·  {} Ko",
+                                    self.live_view.width,
+                                    self.live_view.height,
+                                    self.live_view.last_bytes / 1024
+                                ))
+                                .color(MUTED)
+                                .small(),
+                            );
+                        }
+                    });
 
-            ui.add_space(6.0);
-            egui::Frame::group(ui.style())
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    let h = (ui.available_height() - 8.0).max(180.0);
-                    if self.live_running || self.capture_view.texture.is_none() {
-                        self.live_view.show(ui, h);
-                    } else {
-                        self.capture_view.show(ui, h);
-                    }
-                });
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            let h = (ui.available_height() - 8.0).max(180.0);
+                            if self.live_running || self.capture_view.texture.is_none() {
+                                self.live_view.show(ui, h);
+                            } else {
+                                self.capture_view.show(ui, h);
+                            }
+                        });
+                },
+            );
+
+            ui.add_space(GAP);
+
+            ui.allocate_ui_with_layout(
+                egui::vec2(SIDE_W, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(SIDE_W);
+                    ui.set_clip_rect(ui.max_rect());
+                    self.show_shoot_side(ui, bridge);
+                },
+            );
         });
     }
 
@@ -212,9 +224,7 @@ impl ControlPanels {
         ui.add_space(8.0);
 
         let mut apply: Option<(PropKind, String)> = None;
-        apply = self
-            .prop_picker(ui, "ISO", PropKind::Iso)
-            .or(apply);
+        apply = self.prop_picker(ui, "ISO", PropKind::Iso).or(apply);
         ui.add_space(6.0);
         apply = self
             .prop_picker(ui, "Ouverture", PropKind::Aperture)
@@ -236,9 +246,10 @@ impl ControlPanels {
         ui.label(RichText::new("Capture").strong().size(15.0));
         ui.add_space(8.0);
 
+        let trigger_w = ui.available_width();
         let trigger = egui::Button::new(RichText::new("Déclencher").strong().size(18.0))
             .fill(ACCENT)
-            .min_size(egui::vec2(ui.available_width(), 44.0));
+            .min_size(egui::vec2(trigger_w, 44.0));
         if ui.add_enabled(!self.shoot_busy, trigger).clicked() {
             self.shoot_busy = true;
             bridge.capture();
@@ -248,46 +259,12 @@ impl ControlPanels {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Capture (aperçu)…");
+                ui.label("Capture…");
             });
         }
-
-        if let Some((name, data)) = &self.last_preview {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("{name}  ·  {} Ko", data.len() / 1024))
-                    .color(MUTED)
-                    .small(),
-            );
-            if ui
-                .add(egui::Button::new("Enregistrer aperçu…").min_size(egui::vec2(
-                    ui.available_width(),
-                    28.0,
-                )))
-                .clicked()
-            {
-                let suggested = name.clone();
-                let bytes = data.clone();
-                std::thread::Builder::new()
-                    .name("dubdslr-save".into())
-                    .spawn(move || {
-                        let _ = dubdslr::save_dialog(&suggested, &bytes);
-                    })
-                    .ok();
-            }
-        }
-
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(
-                "Aperçu JPEG à l'écran. Les fichiers complets restent sur la carte SD.",
-            )
-            .color(MUTED)
-            .small(),
-        );
     }
 
-    /// Combo + ◀▶ steppers; returns a value to apply when the user changes it.
+    /// Combo + ◀▶ ; layout right-to-left so the trailing stepper never clips.
     fn prop_picker(
         &mut self,
         ui: &mut egui::Ui,
@@ -310,52 +287,50 @@ impl ControlPanels {
 
         ui.label(RichText::new(label).strong());
         ui.horizontal(|ui| {
-            let step_w = 28.0;
-            let gap = ui.spacing().item_spacing.x;
-            // Reserve both steppers up front so ▶ is never clipped.
-            let combo_w = (ui.available_width() - 2.0 * step_w - 2.0 * gap).max(88.0);
+            // Theme uses wide button padding — shrink locally for steppers.
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
 
-            if ui
-                .add_enabled(!busy, egui::Button::new("◀").min_size(egui::vec2(step_w, 28.0)))
-                .clicked()
-            {
-                if let Some(v) = step_prop_value(kind, &current, -1) {
-                    picked = Some(v.to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_enabled(!busy, egui::Button::new("▶")).clicked() {
+                    if let Some(v) = step_prop_value(kind, &current, 1) {
+                        picked = Some(v.to_string());
+                    }
                 }
-            }
 
-            ui.add_enabled_ui(!busy, |ui| {
-                egui::ComboBox::from_id_salt(format!("prop_{}", kind.as_str()))
-                    .selected_text(RichText::new(&display).strong())
-                    .width(combo_w)
-                    .height(28.0)
-                    .show_ui(ui, |ui| {
-                        ui.set_min_width(combo_w);
-                        let mut seen_current = false;
-                        for &opt in choices {
-                            let selected = current.eq_ignore_ascii_case(opt);
-                            if selected {
-                                seen_current = true;
-                            }
-                            if ui.selectable_label(selected, opt).clicked() {
-                                picked = Some(opt.to_string());
-                            }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("◀")).clicked() {
+                        if let Some(v) = step_prop_value(kind, &current, -1) {
+                            picked = Some(v.to_string());
                         }
-                        if !current.is_empty() && !seen_current {
-                            ui.separator();
-                            let _ = ui.selectable_label(true, &current);
-                        }
+                    }
+
+                    let combo_w = ui.available_width().max(64.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt(format!("prop_{}", kind.as_str()))
+                            .selected_text(RichText::new(&display).strong())
+                            .width(combo_w)
+                            .height(28.0)
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(combo_w.min(220.0));
+                                let mut seen_current = false;
+                                for &opt in choices {
+                                    let selected = current.eq_ignore_ascii_case(opt);
+                                    if selected {
+                                        seen_current = true;
+                                    }
+                                    if ui.selectable_label(selected, opt).clicked() {
+                                        picked = Some(opt.to_string());
+                                    }
+                                }
+                                if !current.is_empty() && !seen_current {
+                                    ui.separator();
+                                    let _ = ui.selectable_label(true, &current);
+                                }
+                            });
                     });
+                });
             });
-
-            if ui
-                .add_enabled(!busy, egui::Button::new("▶").min_size(egui::vec2(step_w, 28.0)))
-                .clicked()
-            {
-                if let Some(v) = step_prop_value(kind, &current, 1) {
-                    picked = Some(v.to_string());
-                }
-            }
         });
 
         let Some(value) = picked else {
