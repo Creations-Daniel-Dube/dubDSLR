@@ -1,6 +1,6 @@
 [package]
 name = "dubDSLR"
-version = "0.1.0"
+version = "0.2.20261206"
 edition = "2024"
 
 [dependencies]
